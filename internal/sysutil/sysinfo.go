@@ -5,6 +5,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -21,18 +22,19 @@ type SysInfo struct {
 }
 
 var (
+	cpuMu               sync.Mutex
 	prevIdle, prevTotal uint64
 )
 
 func CollectSysInfo(startTime time.Time) *SysInfo {
 	info := &SysInfo{
-		SysUptime:     getUptime(),
-		SysMemFree:    getMemFree(),
-		SysLoad:       getLoad(),
+		SysUptime:        getUptime(),
+		SysMemFree:       getMemFree(),
+		SysLoad:          getLoad(),
 		NFConntrackCount: getNFConntrackCount(),
-		CPUUsage:      getCPUUsage(),
-		CPUTemp:       getCPUTemp(),
-		WifidogUptime: int64(time.Since(startTime).Seconds()),
+		CPUUsage:         getCPUUsage(),
+		CPUTemp:          getCPUTemp(),
+		WifidogUptime:    int64(time.Since(startTime).Seconds()),
 	}
 
 	return info
@@ -122,6 +124,9 @@ func getCPUUsage() float64 {
 		line := scanner.Text()
 		if strings.HasPrefix(line, "cpu ") {
 			fields := strings.Fields(line)[1:]
+			if len(fields) < 4 {
+				return 0
+			}
 			var total uint64
 			for _, f := range fields {
 				val, _ := strconv.ParseUint(f, 10, 64)
@@ -129,7 +134,16 @@ func getCPUUsage() float64 {
 			}
 			idle, _ := strconv.ParseUint(fields[3], 10, 64)
 
+			cpuMu.Lock()
+			defer cpuMu.Unlock()
+
 			if prevTotal == 0 {
+				prevIdle = idle
+				prevTotal = total
+				return 0
+			}
+
+			if total <= prevTotal || idle < prevIdle {
 				prevIdle = idle
 				prevTotal = total
 				return 0
@@ -141,7 +155,7 @@ func getCPUUsage() float64 {
 			prevIdle = idle
 			prevTotal = total
 
-			if diffTotal == 0 {
+			if diffTotal == 0 || diffIdle > diffTotal {
 				return 0
 			}
 

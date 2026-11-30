@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -12,6 +13,9 @@ import (
 // to a prefix length (e.g. 24). Returns an error if the string is not a valid
 // IPv4 netmask.
 func netmaskToPrefixLen(netmask string) (int, error) {
+	if strings.Contains(netmask, ":") {
+		return 0, fmt.Errorf("not an IPv4 netmask: %s", netmask)
+	}
 	ip := net.ParseIP(netmask)
 	if ip == nil {
 		return 0, fmt.Errorf("invalid netmask: %s", netmask)
@@ -46,6 +50,55 @@ func networkAddress(ipStr string, prefix int) string {
 	}
 	masked := ip4.Mask(net.CIDRMask(prefix, 32))
 	return masked.String()
+}
+
+func validateLanUnicastIPv4(rawIP string, prefix int) (string, error) {
+	ipaddr := strings.TrimSpace(rawIP)
+	if ipaddr == "" {
+		return "", fmt.Errorf("ipaddr is required")
+	}
+	if strings.Contains(ipaddr, ":") {
+		return "", fmt.Errorf("ipaddr must be an IPv4 address: %q", rawIP)
+	}
+	parsed := net.ParseIP(ipaddr)
+	if parsed == nil {
+		return "", fmt.Errorf("invalid ipaddr: %q", rawIP)
+	}
+	ip4 := parsed.To4()
+	if ip4 == nil {
+		return "", fmt.Errorf("ipaddr must be an IPv4 address: %q", rawIP)
+	}
+	if ip4.IsUnspecified() {
+		return "", fmt.Errorf("ipaddr cannot be unspecified (0.0.0.0)")
+	}
+	if ip4.IsLoopback() {
+		return "", fmt.Errorf("ipaddr cannot be loopback: %q", rawIP)
+	}
+	if ip4.IsMulticast() || ip4.IsLinkLocalMulticast() {
+		return "", fmt.Errorf("ipaddr cannot be multicast: %q", rawIP)
+	}
+	if ip4.IsLinkLocalUnicast() {
+		return "", fmt.Errorf("ipaddr cannot be link-local: %q", rawIP)
+	}
+	if ip4.Equal(net.IPv4bcast) || ip4[0] >= 240 {
+		return "", fmt.Errorf("ipaddr cannot be broadcast or reserved: %q", rawIP)
+	}
+
+	if prefix < 1 || prefix > 30 {
+		return "", fmt.Errorf("prefix_len must be between 1 and 30, got %d", prefix)
+	}
+
+	ipUint := binary.BigEndian.Uint32(ip4)
+	hostMask := uint32(0xffffffff) >> uint(prefix)
+	hostBits := ipUint & hostMask
+	if hostBits == 0 {
+		return "", fmt.Errorf("ipaddr %q cannot be the subnet network address for /%d", ip4.String(), prefix)
+	}
+	if hostBits == hostMask {
+		return "", fmt.Errorf("ipaddr %q cannot be the subnet broadcast address for /%d", ip4.String(), prefix)
+	}
+
+	return ip4.String(), nil
 }
 
 // handleGetBrLan returns the current br-lan (LAN) IP address, netmask, and
@@ -101,14 +154,6 @@ func (d *Dispatcher) handleSetBrLan(req json.RawMessage) (interface{}, error) {
 	}
 	payload := outer.Data
 
-	ipaddr := strings.TrimSpace(payload.Ipaddr)
-	if ipaddr == "" {
-		return nil, fmt.Errorf("ipaddr is required")
-	}
-	if net.ParseIP(ipaddr) == nil {
-		return nil, fmt.Errorf("invalid ipaddr: %q", ipaddr)
-	}
-
 	// Resolve netmask: prefix_len takes priority, then netmask field, then default /24.
 	var prefix int
 	switch {
@@ -118,14 +163,22 @@ func (d *Dispatcher) handleSetBrLan(req json.RawMessage) (interface{}, error) {
 			return nil, fmt.Errorf("prefix_len must be between 1 and 30, got %d", p)
 		}
 		prefix = p
-	case payload.Netmask != "":
+	case strings.TrimSpace(payload.Netmask) != "":
 		var err error
 		prefix, err = netmaskToPrefixLen(strings.TrimSpace(payload.Netmask))
 		if err != nil {
 			return nil, fmt.Errorf("invalid netmask %q: %w", payload.Netmask, err)
 		}
+		if prefix < 1 || prefix > 30 {
+			return nil, fmt.Errorf("netmask prefix_len must be between 1 and 30, got %d", prefix)
+		}
 	default:
 		prefix = 24
+	}
+
+	ipaddr, err := validateLanUnicastIPv4(payload.Ipaddr, prefix)
+	if err != nil {
+		return nil, err
 	}
 	netmask := prefixLenToNetmask(prefix)
 
@@ -142,7 +195,7 @@ func (d *Dispatcher) handleSetBrLan(req json.RawMessage) (interface{}, error) {
 	// Reload network in background; the LAN IP change takes effect after reload.
 	go func() {
 		time.Sleep(200 * time.Millisecond)
-		_, _ = d.exec.Run("/etc/init.d/network reload", 30*time.Second)
+		_, _ = d.runArgs(30*time.Second, "/etc/init.d/network", "reload")
 	}()
 
 	netAddr := networkAddress(ipaddr, prefix)

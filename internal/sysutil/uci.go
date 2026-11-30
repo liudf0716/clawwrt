@@ -8,18 +8,48 @@ import (
 )
 
 type UCI struct {
-	mu sync.Mutex
+	mu         sync.Mutex
+	bin        string
+	argsPrefix []string
 }
 
 func NewUCI() *UCI {
-	return &UCI{}
+	return &UCI{bin: "uci"}
+}
+
+// NewUCIWithConfig creates a UCI helper using a specific uci binary and base flags (e.g. -c <dir>).
+func NewUCIWithConfig(bin string, argsPrefix ...string) *UCI {
+	if strings.TrimSpace(bin) == "" {
+		bin = "uci"
+	}
+	prefix := make([]string, len(argsPrefix))
+	copy(prefix, argsPrefix)
+	return &UCI{
+		bin:        bin,
+		argsPrefix: prefix,
+	}
+}
+
+func (u *UCI) command(args ...string) *exec.Cmd {
+	bin := u.bin
+	if bin == "" {
+		bin = "uci"
+	}
+	fullArgs := make([]string, 0, len(u.argsPrefix)+len(args))
+	fullArgs = append(fullArgs, u.argsPrefix...)
+	fullArgs = append(fullArgs, args...)
+	return exec.Command(bin, fullArgs...)
 }
 
 func (u *UCI) Get(config, section, option string) (string, error) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 
-	out, err := exec.Command("uci", "-q", "get", fmt.Sprintf("%s.%s.%s", config, section, option)).Output()
+	path := fmt.Sprintf("%s.%s.%s", config, section, option)
+	if option == "" {
+		path = fmt.Sprintf("%s.%s", config, section)
+	}
+	out, err := u.command("-q", "get", path).Output()
 	if err != nil {
 		return "", err
 	}
@@ -35,14 +65,14 @@ func (u *UCI) Set(config, section, option, value string) error {
 		target = fmt.Sprintf("%s.%s=%s", config, section, value)
 	}
 
-	return exec.Command("uci", "set", target).Run()
+	return u.command("set", target).Run()
 }
 
 func (u *UCI) Commit(config string) error {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 
-	return exec.Command("uci", "commit", config).Run()
+	return u.command("commit", config).Run()
 }
 
 func (u *UCI) Delete(config, section, option string) error {
@@ -54,14 +84,14 @@ func (u *UCI) Delete(config, section, option string) error {
 		path = fmt.Sprintf("%s.%s", config, section)
 	}
 
-	return exec.Command("uci", "delete", path).Run()
+	return u.command("delete", path).Run()
 }
 
 func (u *UCI) Add(config, sectionType string) (string, error) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 
-	out, err := exec.Command("uci", "add", config, sectionType).Output()
+	out, err := u.command("add", config, sectionType).Output()
 	if err != nil {
 		return "", err
 	}
@@ -72,21 +102,21 @@ func (u *UCI) AddList(config, section, option, value string) error {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 
-	return exec.Command("uci", "add_list", fmt.Sprintf("%s.%s.%s=%s", config, section, option, value)).Run()
+	return u.command("add_list", fmt.Sprintf("%s.%s.%s=%s", config, section, option, value)).Run()
 }
 
 func (u *UCI) DelList(config, section, option, value string) error {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 
-	return exec.Command("uci", "del_list", fmt.Sprintf("%s.%s.%s=%s", config, section, option, value)).Run()
+	return u.command("del_list", fmt.Sprintf("%s.%s.%s=%s", config, section, option, value)).Run()
 }
 
 func (u *UCI) Show(config string) (string, error) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 
-	out, err := exec.Command("uci", "show", config).Output()
+	out, err := u.command("show", config).Output()
 	return string(out), err
 }
 
@@ -95,10 +125,10 @@ func (u *UCI) SetList(config, section, option string, values []string) error {
 	defer u.mu.Unlock()
 
 	// First delete existing list
-	_ = exec.Command("uci", "delete", fmt.Sprintf("%s.%s.%s", config, section, option)).Run()
+	_ = u.command("delete", fmt.Sprintf("%s.%s.%s", config, section, option)).Run()
 
 	for _, v := range values {
-		err := exec.Command("uci", "add_list", fmt.Sprintf("%s.%s.%s=%s", config, section, option, v)).Run()
+		err := u.command("add_list", fmt.Sprintf("%s.%s.%s=%s", config, section, option, v)).Run()
 		if err != nil {
 			return err
 		}
@@ -110,30 +140,54 @@ func (u *UCI) GetSections(config, sectionType string) ([]string, error) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 
-	out, err := exec.Command("uci", "show", config).Output()
+	out, err := u.command("show", config).Output()
 	if err != nil {
 		return nil, err
 	}
 
-	var sections []string
-	lines := strings.Split(string(out), "\n")
-	for _, line := range lines {
-		if strings.Contains(line, "="+sectionType) {
-			parts := strings.Split(line, ".")
-			if len(parts) >= 2 {
-				namePart := strings.Split(parts[1], "=")
-				sections = append(sections, namePart[0])
-			}
-		}
+	return parseUCISections(string(out), config, sectionType), nil
+}
+
+func parseUCISections(out, config, sectionType string) []string {
+	if config == "" || sectionType == "" {
+		return nil
 	}
-	return sections, nil
+	prefix := config + "."
+	var sections []string
+	lines := strings.Split(out, "\n")
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		eqParts := strings.SplitN(line, "=", 2)
+		if len(eqParts) != 2 {
+			continue
+		}
+		lhs := strings.TrimSpace(eqParts[0])
+		rhs := strings.TrimSpace(eqParts[1])
+		// Section definitions have unquoted RHS equal to sectionType;
+		// option/list lines single-quote their values on the RHS.
+		if rhs != sectionType {
+			continue
+		}
+		if !strings.HasPrefix(lhs, prefix) {
+			continue
+		}
+		sectionName := strings.TrimPrefix(lhs, prefix)
+		if sectionName == "" {
+			continue
+		}
+		sections = append(sections, sectionName)
+	}
+	return sections
 }
 
 func (u *UCI) GetList(config, section, option string) ([]string, error) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 
-	out, err := exec.Command("uci", "-q", "get", fmt.Sprintf("%s.%s.%s", config, section, option)).Output()
+	out, err := u.command("-q", "get", fmt.Sprintf("%s.%s.%s", config, section, option)).Output()
 	if err != nil {
 		return nil, err
 	}

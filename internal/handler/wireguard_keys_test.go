@@ -1,7 +1,9 @@
 package handler
 
 import (
-	"errors"
+	"context"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -11,71 +13,47 @@ import (
 )
 
 type wireguardKeyRecordingRunner struct {
-	commands []string
-	files    map[string]string
-	pubKey   string
+	argsLog [][]string
+	stdin   string
+	pubKey  string
 }
 
 func (r *wireguardKeyRecordingRunner) Run(command string, timeout time.Duration) (string, error) {
-	r.commands = append(r.commands, command)
-	if r.files == nil {
-		r.files = make(map[string]string)
-	}
-
-	switch {
-	case command == "mkdir -p /etc/wireguard":
-		return "", nil
-	case strings.Contains(command, "cat /etc/wireguard/wg0_private.key"):
-		if value, ok := r.files["/etc/wireguard/wg0_private.key"]; ok {
-			return value + "\n", nil
-		}
-		return "", errors.New("missing private key file")
-	case strings.Contains(command, "cat /etc/wireguard/wg0_public.key"):
-		if value, ok := r.files["/etc/wireguard/wg0_public.key"]; ok {
-			return value + "\n", nil
-		}
-		return "", errors.New("missing public key file")
-	case command == "wg genkey":
-		return "generated-private-key\n", nil
-	case strings.Contains(command, "| wg pubkey"):
-		return r.pubKey + "\n", nil
-	case strings.Contains(command, " > /etc/wireguard/wg0_private.key"):
-		privateKey := extractQuotedValue(command, "printf '%s\n' '", "' > /etc/wireguard/wg0_private.key")
-		if privateKey != "" {
-			r.files["/etc/wireguard/wg0_private.key"] = privateKey
-		}
-		return "", nil
-	case strings.Contains(command, " > /etc/wireguard/wg0_public.key"):
-		publicKey := extractQuotedValue(command, "printf '%s\n' '", "' > /etc/wireguard/wg0_public.key")
-		if publicKey != "" {
-			r.files["/etc/wireguard/wg0_public.key"] = publicKey
-		}
-		return "", nil
-	default:
-		return "", nil
-	}
+	return "", nil
 }
 
-func extractQuotedValue(command, prefix, suffix string) string {
-	start := strings.Index(command, prefix)
-	if start < 0 {
-		return ""
+func (r *wireguardKeyRecordingRunner) RunArgs(_ context.Context, binary string, args ...string) (string, error) {
+	r.argsLog = append(r.argsLog, append([]string{binary}, args...))
+	if binary == "wg" && len(args) == 1 && args[0] == "genkey" {
+		return "generated-private-key\n", nil
 	}
-	start += len(prefix)
-	end := strings.LastIndex(command, suffix)
-	if end <= start {
-		return ""
+	return "", nil
+}
+
+func (r *wireguardKeyRecordingRunner) RunArgsWithInput(_ context.Context, input string, binary string, args ...string) (string, error) {
+	r.argsLog = append(r.argsLog, append([]string{binary}, args...))
+	r.stdin = input
+	if binary == "wg" && len(args) == 1 && args[0] == "pubkey" {
+		return r.pubKey + "\n", nil
 	}
-	return command[start:end]
+	return "", nil
 }
 
 func TestHandleGenerateWireguardKeysOpenWrtReusesExistingFiles(t *testing.T) {
-	runner := &wireguardKeyRecordingRunner{
-		files: map[string]string{
-			"/etc/wireguard/wg0_private.key": "existing-private-key",
-			"/etc/wireguard/wg0_public.key":  "existing-public-key",
-		},
+	oldDir := wireguardConfigDir
+	wireguardConfigDir = t.TempDir()
+	t.Cleanup(func() { wireguardConfigDir = oldDir })
+
+	privPath := filepath.Join(wireguardConfigDir, "wg0_private.key")
+	pubPath := filepath.Join(wireguardConfigDir, "wg0_public.key")
+	if err := os.WriteFile(privPath, []byte("existing-private-key\n"), 0644); err != nil {
+		t.Fatalf("seed priv key: %v", err)
 	}
+	if err := os.WriteFile(pubPath, []byte("existing-public-key\n"), 0644); err != nil {
+		t.Fatalf("seed pub key: %v", err)
+	}
+
+	runner := &wireguardKeyRecordingRunner{}
 	d := &Dispatcher{exec: runner, distro: &sysutil.DistroInfo{ID: sysutil.DistroOpenWrt}}
 
 	response, err := d.handleGenerateWireguardKeysOpenWrt()
@@ -91,17 +69,23 @@ func TestHandleGenerateWireguardKeysOpenWrtReusesExistingFiles(t *testing.T) {
 		t.Fatalf("unexpected public key %q", got)
 	}
 
-	expectedCommands := []string{
-		"mkdir -p /etc/wireguard",
-		"cat /etc/wireguard/wg0_private.key 2>/dev/null",
-		"cat /etc/wireguard/wg0_public.key 2>/dev/null",
+	if len(runner.argsLog) != 0 {
+		t.Fatalf("expected no wg commands when keys already exist, got %#v", runner.argsLog)
 	}
-	if !reflect.DeepEqual(runner.commands, expectedCommands) {
-		t.Fatalf("unexpected commands: got %#v want %#v", runner.commands, expectedCommands)
+	info, err := os.Stat(privPath)
+	if err != nil {
+		t.Fatalf("stat private key failed: %v", err)
+	}
+	if info.Mode().Perm() != 0600 {
+		t.Fatalf("expected private key mode 0600, got %o", info.Mode().Perm())
 	}
 }
 
 func TestHandleGenerateWireguardKeysOpenWrtCreatesAndStoresFiles(t *testing.T) {
+	oldDir := wireguardConfigDir
+	wireguardConfigDir = t.TempDir()
+	t.Cleanup(func() { wireguardConfigDir = oldDir })
+
 	runner := &wireguardKeyRecordingRunner{pubKey: "generated-public-key"}
 	d := &Dispatcher{exec: runner, distro: &sysutil.DistroInfo{ID: sysutil.DistroOpenWrt}}
 
@@ -118,23 +102,40 @@ func TestHandleGenerateWireguardKeysOpenWrtCreatesAndStoresFiles(t *testing.T) {
 		t.Fatalf("unexpected public key %q", got)
 	}
 
-	expectedCommands := []string{
-		"mkdir -p /etc/wireguard",
-		"cat /etc/wireguard/wg0_private.key 2>/dev/null",
-		"cat /etc/wireguard/wg0_public.key 2>/dev/null",
-		"wg genkey",
-		"printf '%s' 'generated-private-key' | wg pubkey",
-		"printf '%s\n' 'generated-private-key' > /etc/wireguard/wg0_private.key",
-		"printf '%s\n' 'generated-public-key' > /etc/wireguard/wg0_public.key",
+	expectedArgs := [][]string{
+		{"wg", "genkey"},
+		{"wg", "pubkey"},
 	}
-	if !reflect.DeepEqual(runner.commands, expectedCommands) {
-		t.Fatalf("unexpected commands: got %#v want %#v", runner.commands, expectedCommands)
+	if !reflect.DeepEqual(runner.argsLog, expectedArgs) {
+		t.Fatalf("unexpected RunArgs calls: got %#v want %#v", runner.argsLog, expectedArgs)
+	}
+	if runner.stdin != "generated-private-key" {
+		t.Fatalf("unexpected stdin to wg pubkey: %q", runner.stdin)
 	}
 
-	if got := runner.files["/etc/wireguard/wg0_private.key"]; got != "generated-private-key" {
-		t.Fatalf("unexpected private key file contents %q", got)
+	privPath := filepath.Join(wireguardConfigDir, "wg0_private.key")
+	pubPath := filepath.Join(wireguardConfigDir, "wg0_public.key")
+
+	privBytes, err := os.ReadFile(privPath)
+	if err != nil {
+		t.Fatalf("read private key failed: %v", err)
 	}
-	if got := runner.files["/etc/wireguard/wg0_public.key"]; got != "generated-public-key" {
-		t.Fatalf("unexpected public key file contents %q", got)
+	if strings.TrimSpace(string(privBytes)) != "generated-private-key" {
+		t.Fatalf("unexpected private key file contents %q", string(privBytes))
+	}
+	privInfo, err := os.Stat(privPath)
+	if err != nil {
+		t.Fatalf("stat private key failed: %v", err)
+	}
+	if privInfo.Mode().Perm() != 0600 {
+		t.Fatalf("expected private key mode 0600, got %o", privInfo.Mode().Perm())
+	}
+
+	pubBytes, err := os.ReadFile(pubPath)
+	if err != nil {
+		t.Fatalf("read public key failed: %v", err)
+	}
+	if strings.TrimSpace(string(pubBytes)) != "generated-public-key" {
+		t.Fatalf("unexpected public key file contents %q", string(pubBytes))
 	}
 }

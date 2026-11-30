@@ -3,11 +3,14 @@ package transport
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -17,46 +20,139 @@ import (
 	"github.com/liudf0716/clawwrt/internal/sysutil"
 )
 
+const (
+	wsReadLimitBytes  = 1 << 20 // 1 MiB
+	wsWriteTimeout    = 10 * time.Second
+	wsMinReadTimeout  = 90 * time.Second
+	wsMaxConcurrentOp = 32
+)
+
 type Dispatcher interface {
 	Dispatch(op, reqID string, raw json.RawMessage) ([]byte, error)
 	GetHeartbeatPayload() map[string]interface{}
 }
 
+type wifiChangeNotifier interface {
+	SetOnWifiChanged(fn func())
+}
+
+type fatalAuthError struct {
+	err error
+}
+
+func (e *fatalAuthError) Error() string {
+	return fmt.Sprintf("auth failed (1008): %v", e.err)
+}
+
+func (e *fatalAuthError) Unwrap() error {
+	return e.err
+}
+
 type WSClient struct {
 	cfg                       *config.Config
 	conn                      *websocket.Conn
-	mu                        sync.Mutex
+	connMu                    sync.Mutex // guards c.conn pointer ONLY (never held across network I/O)
+	writeMu                   sync.Mutex // serializes WebSocket writes without blocking close()
+	opSem                     chan struct{}
 	hostapdMu                 sync.Mutex
 	hostapdWirelessMu         sync.RWMutex
+	hostapdRefreshMu          sync.Mutex
 	dispatcher                Dispatcher
 	startTime                 time.Time
 	stopCh                    chan struct{}
 	hostapdConnectStarted     map[string]time.Time
+	hostapdConnectReported    map[string]time.Time
 	hostapdDisconnectStarted  map[string]time.Time
 	hostapdDisconnectReported map[string]time.Time
 	hostapdWirelessByIface    map[string]hostapdWirelessInfo
+	hostapdWirelessCacheAt    time.Time
+	hostapdWirelessDirty      bool
 }
 
 func NewWSClient(cfg *config.Config, d Dispatcher) *WSClient {
-	return &WSClient{
+	c := &WSClient{
 		cfg:                       cfg,
 		dispatcher:                d,
 		startTime:                 time.Now(),
 		stopCh:                    make(chan struct{}),
+		opSem:                     make(chan struct{}, wsMaxConcurrentOp),
 		hostapdConnectStarted:     make(map[string]time.Time),
+		hostapdConnectReported:    make(map[string]time.Time),
 		hostapdDisconnectStarted:  make(map[string]time.Time),
 		hostapdDisconnectReported: make(map[string]time.Time),
 		hostapdWirelessByIface:    make(map[string]hostapdWirelessInfo),
+	}
+	if notifier, ok := d.(wifiChangeNotifier); ok && notifier != nil {
+		notifier.SetOnWifiChanged(c.InvalidateHostapdWirelessCache)
+	}
+	return c
+}
+
+func (c *WSClient) getOpSem() chan struct{} {
+	c.connMu.Lock()
+	defer c.connMu.Unlock()
+	if c.opSem == nil {
+		c.opSem = make(chan struct{}, wsMaxConcurrentOp)
+	}
+	return c.opSem
+}
+
+func (c *WSClient) readTimeout() time.Duration {
+	hb := 60
+	if c.cfg != nil && c.cfg.HeartbeatInterval > 0 {
+		hb = c.cfg.HeartbeatInterval
+	}
+	d := time.Duration(hb) * 3 * time.Second
+	if d < wsMinReadTimeout {
+		d = wsMinReadTimeout
+	}
+	return d
+}
+
+func (c *WSClient) getConn() *websocket.Conn {
+	c.connMu.Lock()
+	conn := c.conn
+	c.connMu.Unlock()
+	return conn
+}
+
+func (c *WSClient) setConn(conn *websocket.Conn) {
+	c.connMu.Lock()
+	c.conn = conn
+	c.connMu.Unlock()
+}
+
+func (c *WSClient) closeConn(target *websocket.Conn) {
+	c.connMu.Lock()
+	conn := c.conn
+	if target == nil || conn == target {
+		c.conn = nil
+	} else {
+		conn = target
+	}
+	c.connMu.Unlock()
+
+	if conn != nil {
+		_ = conn.Close()
 	}
 }
 
 func (c *WSClient) Run(ctx context.Context) error {
 	backoff := 2 * time.Second
-	go c.runHostapdEventWatchers(ctx)
+	var watcherWG sync.WaitGroup
+	watcherWG.Add(1)
+	go func() {
+		defer watcherWG.Done()
+		c.runHostapdEventWatchers(ctx)
+	}()
+	defer watcherWG.Wait()
 
 	for {
-		err := c.connect(ctx)
+		conn, err := c.connect(ctx)
 		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			log.Printf("Connect error: %v, retrying in %v...", err, backoff)
 			select {
 			case <-time.After(backoff):
@@ -73,23 +169,34 @@ func (c *WSClient) Run(ctx context.Context) error {
 		// Reset backoff on success
 		backoff = 2 * time.Second
 
-		// Successfully connected, start read loop and heartbeat
+		// Per-connection lifecycle context ensures old heartbeat/read loops always terminate on reconnect
+		connCtx, connCancel := context.WithCancel(ctx)
 		errCh := make(chan error, 2)
-		go func() { errCh <- c.readLoop(ctx) }()
-		go func() { errCh <- c.heartbeatLoop(ctx) }()
+		go func() { errCh <- c.readLoop(connCtx, conn) }()
+		go func() { errCh <- c.heartbeatLoop(connCtx, conn) }()
 
 		select {
-		case err := <-errCh:
-			log.Printf("Connection lost: %v", err)
-			c.close()
+		case loopErr := <-errCh:
+			connCancel()
+			c.closeConn(conn)
+			secondErr := <-errCh
+
+			var authErr *fatalAuthError
+			if errors.As(loopErr, &authErr) || errors.As(secondErr, &authErr) {
+				return loopErr
+			}
+			log.Printf("Connection lost: %v", loopErr)
 		case <-ctx.Done():
-			c.close()
+			connCancel()
+			c.closeConn(conn)
+			<-errCh
+			<-errCh
 			return ctx.Err()
 		}
 	}
 }
 
-func (c *WSClient) connect(ctx context.Context) error {
+func (c *WSClient) connect(ctx context.Context) (*websocket.Conn, error) {
 	scheme := "ws"
 	if c.cfg.UseSSL {
 		scheme = "wss"
@@ -97,7 +204,7 @@ func (c *WSClient) connect(ctx context.Context) error {
 
 	u := url.URL{
 		Scheme: scheme,
-		Host:   fmt.Sprintf("%s:%d", c.cfg.ServerAddr, c.cfg.ServerPort),
+		Host:   net.JoinHostPort(c.cfg.ServerAddr, strconv.Itoa(c.cfg.ServerPort)),
 		Path:   c.cfg.WSPath,
 	}
 
@@ -112,15 +219,33 @@ func (c *WSClient) connect(ctx context.Context) error {
 
 	dialer, err := newWebSocketDialer(c.cfg)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	conn, resp, err := dialer.DialContext(ctx, u.String(), nil)
 	if err != nil {
-		return fmt.Errorf("dial websocket %s failed: %w%s", u.String(), err, formatHandshakeResponse(resp))
+		return nil, fmt.Errorf("dial websocket %s failed: %w%s", u.String(), err, formatHandshakeResponse(resp))
 	}
 
-	c.conn = conn
+	readTimeout := c.readTimeout()
+	conn.SetReadLimit(wsReadLimitBytes)
+	_ = conn.SetReadDeadline(time.Now().Add(readTimeout))
+	conn.SetPongHandler(func(string) error {
+		return conn.SetReadDeadline(time.Now().Add(readTimeout))
+	})
+	conn.SetPingHandler(func(appData string) error {
+		_ = conn.SetReadDeadline(time.Now().Add(readTimeout))
+		err := conn.WriteControl(websocket.PongMessage, []byte(appData), time.Now().Add(wsWriteTimeout))
+		if err == websocket.ErrCloseSent {
+			return nil
+		}
+		if ne, ok := err.(net.Error); ok && ne.Temporary() {
+			return nil
+		}
+		return err
+	})
+
+	c.setConn(conn)
 
 	// Send connect message
 	msg := c.dispatcher.GetHeartbeatPayload()
@@ -129,7 +254,12 @@ func (c *WSClient) connect(ctx context.Context) error {
 	msg["token"] = c.cfg.Token
 	msg["req_id"] = fmt.Sprintf("%016x", time.Now().UnixNano())
 
-	return c.SendJSON(msg)
+	if err := c.writeJSON(conn, msg); err != nil {
+		c.closeConn(conn)
+		return nil, err
+	}
+
+	return conn, nil
 }
 
 func formatHandshakeResponse(resp *http.Response) string {
@@ -155,13 +285,34 @@ func formatHandshakeResponse(resp *http.Response) string {
 	return fmt.Sprintf(" (http_status=%d)", resp.StatusCode)
 }
 
-func (c *WSClient) SendJSON(v interface{}) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.conn == nil {
+func (c *WSClient) writeJSON(conn *websocket.Conn, v interface{}) error {
+	if conn == nil {
 		return fmt.Errorf("connection closed")
 	}
-	return c.conn.WriteJSON(v)
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if c.getConn() != conn {
+		return fmt.Errorf("connection closed")
+	}
+	_ = conn.SetWriteDeadline(time.Now().Add(wsWriteTimeout))
+	return conn.WriteJSON(v)
+}
+
+func (c *WSClient) writeText(conn *websocket.Conn, data []byte) error {
+	if conn == nil {
+		return fmt.Errorf("connection closed")
+	}
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if c.getConn() != conn {
+		return fmt.Errorf("connection closed")
+	}
+	_ = conn.SetWriteDeadline(time.Now().Add(wsWriteTimeout))
+	return conn.WriteMessage(websocket.TextMessage, data)
+}
+
+func (c *WSClient) SendJSON(v interface{}) error {
+	return c.writeJSON(c.getConn(), v)
 }
 
 // SendEvent sends an unsolicited push event to the openclaw-wrt server.
@@ -177,12 +328,23 @@ func (c *WSClient) SendEvent(op string, data interface{}) error {
 	return c.SendJSON(msg)
 }
 
-func (c *WSClient) readLoop(ctx context.Context) error {
+func (c *WSClient) readLoop(ctx context.Context, conn *websocket.Conn) error {
+	if conn == nil {
+		return fmt.Errorf("connection closed")
+	}
+	sem := c.getOpSem()
+	readTimeout := c.readTimeout()
+
 	for {
-		_, message, err := c.conn.ReadMessage()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(readTimeout))
+		_, message, err := conn.ReadMessage()
 		if err != nil {
 			if websocket.IsCloseError(err, 1008) {
-				log.Fatalf("FATAL: Auth failed (1008). Check token.")
+				log.Printf("FATAL: Auth failed (1008). Check token.")
+				return &fatalAuthError{err: err}
 			}
 			return err
 		}
@@ -197,36 +359,58 @@ func (c *WSClient) readLoop(ctx context.Context) error {
 		if opRaw, ok := raw["op"]; ok {
 			var op string
 			var reqID string
-			json.Unmarshal(opRaw, &op)
+			_ = json.Unmarshal(opRaw, &op)
 			if rid, ok := raw["req_id"]; ok {
-				json.Unmarshal(rid, &reqID)
+				_ = json.Unmarshal(rid, &reqID)
 			}
 
-			go c.handleOp(op, reqID, message)
+			msgCopy := append(json.RawMessage(nil), message...)
+			select {
+			case sem <- struct{}{}:
+				go func(opName, id string, payload json.RawMessage) {
+					defer func() { <-sem }()
+					c.handleOp(ctx, conn, opName, id, payload)
+				}(op, reqID, msgCopy)
+			case <-ctx.Done():
+				return ctx.Err()
+			}
 		} else if _, ok := raw["response"]; ok {
 			// Ignore server responses to connect/heartbeat
-			log.Printf("Received response: %s", string(message))
+			log.Printf("Received server response (bytes=%d)", len(message))
 		}
 	}
 }
 
-func (c *WSClient) handleOp(op, reqID string, raw json.RawMessage) {
+func (c *WSClient) handleOp(ctx context.Context, conn *websocket.Conn, op, reqID string, raw json.RawMessage) {
+	if ctx.Err() != nil {
+		return
+	}
 	resp, err := c.dispatcher.Dispatch(op, reqID, raw)
 	if err != nil {
 		log.Printf("Dispatch error: %v", err)
-		return
+		fallback, marshalErr := json.Marshal(NewErrorResponse(reqID, 500, err.Error()))
+		if marshalErr != nil {
+			return
+		}
+		resp = fallback
 	}
 	if resp != nil {
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		if c.conn != nil {
-			c.conn.WriteMessage(websocket.TextMessage, resp)
+		if err := c.writeText(conn, resp); err != nil {
+			log.Printf("Write response failed for op=%s reqID=%s: %v", op, reqID, err)
 		}
 	}
 }
 
-func (c *WSClient) heartbeatLoop(ctx context.Context) error {
-	ticker := time.NewTicker(time.Duration(c.cfg.HeartbeatInterval) * time.Second)
+func (c *WSClient) heartbeatLoop(ctx context.Context, conn *websocket.Conn) error {
+	hb := 60
+	if c.cfg != nil {
+		hb = c.cfg.HeartbeatInterval
+	}
+	if hb <= 0 {
+		return fmt.Errorf("invalid heartbeat interval: %d", hb)
+	}
+
+	ticker := time.NewTicker(time.Duration(hb) * time.Second)
 	defer ticker.Stop()
 
 	for {
@@ -239,7 +423,7 @@ func (c *WSClient) heartbeatLoop(ctx context.Context) error {
 			msg["req_id"] = fmt.Sprintf("%016x", time.Now().UnixNano())
 			msg["sys_info"] = sysutil.CollectSysInfo(c.startTime)
 
-			if err := c.SendJSON(msg); err != nil {
+			if err := c.writeJSON(conn, msg); err != nil {
 				return err
 			}
 		case <-ctx.Done():
@@ -249,10 +433,5 @@ func (c *WSClient) heartbeatLoop(ctx context.Context) error {
 }
 
 func (c *WSClient) close() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.conn != nil {
-		c.conn.Close()
-		c.conn = nil
-	}
+	c.closeConn(nil)
 }

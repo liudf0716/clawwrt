@@ -10,14 +10,27 @@ import (
 
 const WdctlxSock = "/tmp/wdctlx.sock"
 
-type WdctlxClient struct{}
+type WdctlxClient struct {
+	sockPath string
+}
 
 func NewWdctlxClient() *WdctlxClient {
-	return &WdctlxClient{}
+	return &WdctlxClient{sockPath: WdctlxSock}
+}
+
+func NewWdctlxClientWithPath(sockPath string) *WdctlxClient {
+	return &WdctlxClient{sockPath: sockPath}
+}
+
+func (w *WdctlxClient) SockPath() string {
+	if w != nil && w.sockPath != "" {
+		return w.sockPath
+	}
+	return WdctlxSock
 }
 
 func (w *WdctlxClient) IsAvailable() bool {
-	info, err := os.Stat(WdctlxSock)
+	info, err := os.Stat(w.SockPath())
 	if err != nil {
 		return false
 	}
@@ -25,7 +38,7 @@ func (w *WdctlxClient) IsAvailable() bool {
 }
 
 func (w *WdctlxClient) Send(command string) (string, error) {
-	conn, err := net.Dial("unix", WdctlxSock)
+	conn, err := net.Dial("unix", w.SockPath())
 	if err != nil {
 		return "", err
 	}

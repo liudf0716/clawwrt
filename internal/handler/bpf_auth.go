@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -14,9 +16,15 @@ func isValidMac(mac string) bool {
 	if len(mac) != 17 {
 		return false
 	}
+	var sep rune
 	for i, c := range mac {
 		if (i+1)%3 == 0 {
 			if c != ':' && c != '-' {
+				return false
+			}
+			if sep == 0 {
+				sep = c
+			} else if c != sep {
 				return false
 			}
 		} else {
@@ -28,7 +36,50 @@ func isValidMac(mac string) bool {
 	return true
 }
 
-// --- bpf.go ---
+func normalizeMac(mac string) (string, error) {
+	trimmed := strings.TrimSpace(mac)
+	if !isValidMac(trimmed) {
+		return "", fmt.Errorf("invalid mac address: %q", mac)
+	}
+	return strings.ReplaceAll(strings.ToLower(trimmed), "-", ":"), nil
+}
+
+func validateBpfTarget(table, rawTarget string) (string, error) {
+	target := strings.TrimSpace(rawTarget)
+	if target == "" {
+		return "", fmt.Errorf("missing target for table %s", table)
+	}
+	switch table {
+	case "ipv4":
+		if strings.Contains(target, ":") {
+			return "", fmt.Errorf("invalid IPv4 address: %q", rawTarget)
+		}
+		ip := net.ParseIP(target)
+		if ip == nil || ip.To4() == nil {
+			return "", fmt.Errorf("invalid IPv4 address: %q", rawTarget)
+		}
+		return ip.To4().String(), nil
+	case "ipv6":
+		if !strings.Contains(target, ":") {
+			return "", fmt.Errorf("invalid IPv6 address: %q", rawTarget)
+		}
+		ip := net.ParseIP(target)
+		if ip == nil || ip.To4() != nil {
+			return "", fmt.Errorf("invalid IPv6 address: %q", rawTarget)
+		}
+		return ip.String(), nil
+	case "mac":
+		return normalizeMac(target)
+	case "sid":
+		id, err := strconv.ParseUint(target, 10, 32)
+		if err != nil {
+			return "", fmt.Errorf("invalid sid target: %q", rawTarget)
+		}
+		return strconv.FormatUint(id, 10), nil
+	default:
+		return "", fmt.Errorf("unsupported table: %s", table)
+	}
+}
 
 func isValidBpfTable(table string) bool {
 	return table == "ipv4" || table == "ipv6" || table == "mac"
@@ -71,7 +122,11 @@ func (d *Dispatcher) handleBpfAdd(req json.RawMessage) (interface{}, error) {
 	if !isValidBpfTable(p.Table) {
 		return nil, fmt.Errorf("invalid table: %s", p.Table)
 	}
-	out, err := d.exec.Run(fmt.Sprintf("aw-bpfctl %s add %s", p.Table, p.Address), 10*time.Second)
+	cleanAddr, err := validateBpfTarget(p.Table, p.Address)
+	if err != nil {
+		return nil, err
+	}
+	out, err := d.runArgs(10*time.Second, "aw-bpfctl", p.Table, "add", cleanAddr)
 	return map[string]string{"output": out}, err
 }
 
@@ -89,7 +144,11 @@ func (d *Dispatcher) handleBpfDel(req json.RawMessage) (interface{}, error) {
 	if !isValidBpfTable(p.Table) {
 		return nil, fmt.Errorf("invalid table: %s", p.Table)
 	}
-	out, err := d.exec.Run(fmt.Sprintf("aw-bpfctl %s del %s", p.Table, p.Address), 10*time.Second)
+	cleanAddr, err := validateBpfTarget(p.Table, p.Address)
+	if err != nil {
+		return nil, err
+	}
+	out, err := d.runArgs(10*time.Second, "aw-bpfctl", p.Table, "del", cleanAddr)
 	return map[string]string{"output": out}, err
 }
 
@@ -106,7 +165,7 @@ func (d *Dispatcher) handleBpfFlush(req json.RawMessage) (interface{}, error) {
 	if !isValidBpfTable(p.Table) {
 		return nil, fmt.Errorf("invalid table: %s", p.Table)
 	}
-	out, err := d.exec.Run(fmt.Sprintf("aw-bpfctl %s flush", p.Table), 10*time.Second)
+	out, err := d.runArgs(10*time.Second, "aw-bpfctl", p.Table, "flush")
 	return map[string]string{"output": out}, err
 }
 
@@ -123,11 +182,15 @@ func (d *Dispatcher) handleBpfJson(req json.RawMessage) (interface{}, error) {
 	if !isValidBpfJsonTable(p.Table) {
 		return nil, fmt.Errorf("invalid table: %s", p.Table)
 	}
-	out, err := d.exec.Run(fmt.Sprintf("aw-bpfctl %s json", p.Table), 10*time.Second)
+	out, err := d.runArgs(10*time.Second, "aw-bpfctl", p.Table, "json")
 	if err != nil {
 		return map[string]string{"output": out, "error": err.Error()}, nil
 	}
-	return json.RawMessage(out), nil
+	trimmed := strings.TrimSpace(out)
+	if trimmed != "" && json.Valid([]byte(trimmed)) {
+		return json.RawMessage(trimmed), nil
+	}
+	return map[string]string{"raw": trimmed}, nil
 }
 
 func (d *Dispatcher) handleBpfUpdate(req json.RawMessage) (interface{}, error) {
@@ -146,7 +209,24 @@ func (d *Dispatcher) handleBpfUpdate(req json.RawMessage) (interface{}, error) {
 	if !isValidBpfUpdateTable(p.Table) {
 		return nil, fmt.Errorf("invalid table: %s", p.Table)
 	}
-	out, err := d.exec.Run(fmt.Sprintf("aw-bpfctl %s update %s downrate %d uprate %d", p.Table, p.Target, p.Downrate, p.Uprate), 10*time.Second)
+	cleanTarget, err := validateBpfTarget(p.Table, p.Target)
+	if err != nil {
+		return nil, err
+	}
+	if p.Downrate < 0 || p.Uprate < 0 {
+		return nil, fmt.Errorf("downrate and uprate must be >= 0")
+	}
+	out, err := d.runArgs(
+		10*time.Second,
+		"aw-bpfctl",
+		p.Table,
+		"update",
+		cleanTarget,
+		"downrate",
+		strconv.FormatInt(p.Downrate, 10),
+		"uprate",
+		strconv.FormatInt(p.Uprate, 10),
+	)
 	return map[string]string{"output": out}, err
 }
 
@@ -165,7 +245,19 @@ func (d *Dispatcher) handleBpfUpdateAll(req json.RawMessage) (interface{}, error
 	if !isValidBpfUpdateTable(p.Table) {
 		return nil, fmt.Errorf("invalid table: %s", p.Table)
 	}
-	out, err := d.exec.Run(fmt.Sprintf("aw-bpfctl %s update_all downrate %d uprate %d", p.Table, p.Downrate, p.Uprate), 10*time.Second)
+	if p.Downrate < 0 || p.Uprate < 0 {
+		return nil, fmt.Errorf("downrate and uprate must be >= 0")
+	}
+	out, err := d.runArgs(
+		10*time.Second,
+		"aw-bpfctl",
+		p.Table,
+		"update_all",
+		"downrate",
+		strconv.FormatInt(p.Downrate, 10),
+		"uprate",
+		strconv.FormatInt(p.Uprate, 10),
+	)
 	return map[string]string{"output": out}, err
 }
 
@@ -182,8 +274,12 @@ func (d *Dispatcher) handleSyncTrustedDomain(req json.RawMessage) (interface{}, 
 	}
 	p := payload.Data
 
-	d.uci.SetList("wifidogx", "common", "trusted_domains", p.Domains)
-	d.uci.Commit("wifidogx")
+	if err := d.uci.SetList("wifidogx", "common", "trusted_domains", p.Domains); err != nil {
+		return nil, err
+	}
+	if err := d.uci.Commit("wifidogx"); err != nil {
+		return nil, err
+	}
 	return "ok", nil
 }
 
@@ -203,8 +299,12 @@ func (d *Dispatcher) handleSyncTrustedWildcardDomains(req json.RawMessage) (inte
 	}
 	p := payload.Data
 
-	d.uci.SetList("wifidogx", "common", "trusted_wildcard_domains", p.Domains)
-	d.uci.Commit("wifidogx")
+	if err := d.uci.SetList("wifidogx", "common", "trusted_wildcard_domains", p.Domains); err != nil {
+		return nil, err
+	}
+	if err := d.uci.Commit("wifidogx"); err != nil {
+		return nil, err
+	}
 	return "ok", nil
 }
 
@@ -230,17 +330,28 @@ func (d *Dispatcher) handleSyncTrustedMac(req json.RawMessage) (interface{}, err
 		macs = p.Values
 	}
 
-	d.uci.SetList("wifidogx", "common", "trustd_macs", macs)
-	d.uci.Commit("wifidogx")
+	cleaned := make([]string, 0, len(macs))
+	for _, m := range macs {
+		norm, err := normalizeMac(m)
+		if err != nil {
+			return nil, err
+		}
+		cleaned = append(cleaned, norm)
+	}
+
+	if err := d.uci.SetList("wifidogx", "common", "trusted_macs", cleaned); err != nil {
+		return nil, err
+	}
+	if err := d.uci.Commit("wifidogx"); err != nil {
+		return nil, err
+	}
 	return "ok", nil
 }
 
 func (d *Dispatcher) handleGetTrustedMac(req json.RawMessage) (interface{}, error) {
-	macs, _ := d.uci.GetList("wifidogx", "common", "trustd_macs")
+	macs, _ := d.uci.GetList("wifidogx", "common", "trusted_macs")
 	return map[string]interface{}{"macs": macs}, nil
 }
-
-// --- auth.go ---
 
 // --- auth.go ---
 
@@ -259,13 +370,13 @@ func (d *Dispatcher) handleGatewayHeartbeat(req json.RawMessage) (interface{}, e
 			curr, _ := d.uci.Get("clawwrt", "main", "auth_mode")
 			newMode := fmt.Sprintf("%d", gw.AuthMode)
 			if curr != newMode {
-				d.uci.Set("clawwrt", "main", "auth_mode", newMode)
-				d.uci.Commit("clawwrt")
+				_ = d.uci.Set("clawwrt", "main", "auth_mode", newMode)
+				_ = d.uci.Commit("clawwrt")
 			}
 		}
 	}
 
-	if !d.wdctlx.IsAvailable() {
+	if d.wdctlx == nil || !d.wdctlx.IsAvailable() {
 		return map[string]string{"status": "waiting_wdctlx"}, nil
 	}
 	res, err := d.wdctlx.Send("status wifidogx")
@@ -280,7 +391,7 @@ func (d *Dispatcher) handleKickoff(req json.RawMessage) (interface{}, error) {
 }
 
 func (d *Dispatcher) handleGetClients(req json.RawMessage) (interface{}, error) {
-	if !d.wdctlx.IsAvailable() {
+	if d.wdctlx == nil || !d.wdctlx.IsAvailable() {
 		return nil, fmt.Errorf("wdctlx not available")
 	}
 	res, err := d.wdctlx.Send("status client")
@@ -299,16 +410,32 @@ func (d *Dispatcher) handleGetClientInfo(req json.RawMessage) (interface{}, erro
 	if err := json.Unmarshal(req, &payload); err != nil {
 		return nil, err
 	}
-	p := payload.Data
-	mac := strings.ToLower(strings.TrimSpace(p.MAC))
-	if !d.wdctlx.IsAvailable() {
-		return nil, fmt.Errorf("wdctlx not available")
-	}
-	res, err := d.wdctlx.Send(fmt.Sprintf("apfree user_info %s", mac))
+	mac, err := normalizeMac(payload.Data.MAC)
 	if err != nil {
 		return nil, err
 	}
-	return normalizeWdctlxResult(res), nil
+	if d.wdctlx == nil || !d.wdctlx.IsAvailable() {
+		return nil, fmt.Errorf("wdctlx not available")
+	}
+	res, err := d.wdctlx.Send("status client")
+	if err != nil {
+		return nil, err
+	}
+
+	var statusResp struct {
+		Clients []map[string]interface{} `json:"clients"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(res)), &statusResp); err != nil {
+		return nil, fmt.Errorf("invalid status client response: %w", err)
+	}
+	for _, client := range statusResp.Clients {
+		rawMAC, _ := client["mac"].(string)
+		normClientMAC, macErr := normalizeMac(rawMAC)
+		if macErr == nil && normClientMAC == mac {
+			return client, nil
+		}
+	}
+	return nil, fmt.Errorf("client not found: %s", mac)
 }
 
 func (d *Dispatcher) handleAuth(req json.RawMessage) (interface{}, error) {
@@ -331,15 +458,24 @@ func (d *Dispatcher) handleAuthClient(req json.RawMessage) (interface{}, error) 
 		return nil, err
 	}
 	p := outer.Data
-	if p.ClientIP == "" || p.ClientMAC == "" {
+	clientIP := strings.TrimSpace(p.ClientIP)
+	if clientIP == "" || strings.TrimSpace(p.ClientMAC) == "" {
 		return nil, fmt.Errorf("missing client_ip or client_mac")
 	}
-	if !d.wdctlx.IsAvailable() {
+	parsedIP := net.ParseIP(clientIP)
+	if parsedIP == nil {
+		return nil, fmt.Errorf("invalid client_ip: %q", p.ClientIP)
+	}
+	clientMAC, err := normalizeMac(p.ClientMAC)
+	if err != nil {
+		return nil, fmt.Errorf("invalid client_mac: %w", err)
+	}
+	if d.wdctlx == nil || !d.wdctlx.IsAvailable() {
 		return nil, fmt.Errorf("wdctlx not available")
 	}
 	payload, err := json.Marshal(map[string]string{
-		"ip":  p.ClientIP,
-		"mac": strings.ToLower(strings.TrimSpace(p.ClientMAC)),
+		"ip":  parsedIP.String(),
+		"mac": clientMAC,
 	})
 	if err != nil {
 		return nil, err
@@ -351,13 +487,12 @@ func (d *Dispatcher) handleAuthClient(req json.RawMessage) (interface{}, error) 
 	return map[string]string{
 		"command":    "add_auth_client",
 		"output":     out,
-		"client_ip":  p.ClientIP,
-		"client_mac": p.ClientMAC,
+		"client_ip":  parsedIP.String(),
+		"client_mac": clientMAC,
 	}, nil
 }
 
 func (d *Dispatcher) handleKickoffClient(req json.RawMessage) (interface{}, error) {
-	log.Printf("handleKickoffClient: request received: %s", string(req))
 	var payload struct {
 		Data struct {
 			Target    string `json:"target"`
@@ -371,23 +506,34 @@ func (d *Dispatcher) handleKickoffClient(req json.RawMessage) (interface{}, erro
 	}
 	p := payload.Data
 
-	target := p.Target
-	if target == "" {
-		if p.ClientMAC != "" {
-			target = strings.ToLower(strings.TrimSpace(p.ClientMAC))
+	rawTarget := strings.TrimSpace(p.Target)
+	if rawTarget == "" {
+		if strings.TrimSpace(p.ClientMAC) != "" {
+			rawTarget = strings.TrimSpace(p.ClientMAC)
 		} else {
-			target = p.ClientIP
+			rawTarget = strings.TrimSpace(p.ClientIP)
 		}
-	} else if isValidMac(target) {
-		target = strings.ToLower(strings.TrimSpace(target))
 	}
 
-	if target == "" {
+	if rawTarget == "" {
 		log.Printf("handleKickoffClient: missing target in request")
 		return nil, fmt.Errorf("missing target")
 	}
 
-	if !d.wdctlx.IsAvailable() {
+	var target string
+	if isValidMac(rawTarget) {
+		norm, err := normalizeMac(rawTarget)
+		if err != nil {
+			return nil, err
+		}
+		target = norm
+	} else if ip := net.ParseIP(rawTarget); ip != nil {
+		target = ip.String()
+	} else {
+		return nil, fmt.Errorf("invalid target %q: must be valid IP or MAC", rawTarget)
+	}
+
+	if d.wdctlx == nil || !d.wdctlx.IsAvailable() {
 		log.Printf("handleKickoffClient: wdctlx not available")
 		return nil, fmt.Errorf("wdctlx not available")
 	}
@@ -419,10 +565,14 @@ func (d *Dispatcher) handleTmpPassClient(req json.RawMessage) (interface{}, erro
 		return nil, err
 	}
 	p := outer.Data
-	if p.ClientMAC == "" {
+	if strings.TrimSpace(p.ClientMAC) == "" {
 		return nil, fmt.Errorf("missing client_mac")
 	}
-	if !d.wdctlx.IsAvailable() {
+	clientMAC, err := normalizeMac(p.ClientMAC)
+	if err != nil {
+		return nil, fmt.Errorf("invalid client_mac: %w", err)
+	}
+	if d.wdctlx == nil || !d.wdctlx.IsAvailable() {
 		return nil, fmt.Errorf("wdctlx not available")
 	}
 	timeout := p.Timeout
@@ -433,7 +583,7 @@ func (d *Dispatcher) handleTmpPassClient(req json.RawMessage) (interface{}, erro
 		"user": []map[string]string{{
 			"serial": fmt.Sprintf("clawwrt-%d", time.Now().UnixNano()),
 			"time":   fmt.Sprintf("%d", timeout),
-			"mac":    strings.ToLower(strings.TrimSpace(p.ClientMAC)),
+			"mac":    clientMAC,
 			"nat":    "0",
 		}},
 	})
@@ -447,7 +597,7 @@ func (d *Dispatcher) handleTmpPassClient(req json.RawMessage) (interface{}, erro
 	return map[string]string{
 		"command":    "user_auth",
 		"output":     out,
-		"client_mac": p.ClientMAC,
+		"client_mac": clientMAC,
 		"timeout":    fmt.Sprintf("%d", timeout),
 	}, nil
 }

@@ -1,17 +1,45 @@
 package handler
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"log"
 	"net"
+	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 )
 
-var lookupDomainIPs = net.LookupIP
+var (
+	lookupDomainIPs        = net.LookupIP
+	wireguardConfigDir     = "/etc/wireguard"
+	openWrtHotplugIfaceDir = "/etc/hotplug.d/iface"
+)
+
+func safePathInDir(baseDir, fileName string) (string, error) {
+	if strings.Contains(fileName, "/") || strings.Contains(fileName, "\\") || fileName == "" || fileName == "." || fileName == ".." {
+		return "", fmt.Errorf("invalid filename: %q", fileName)
+	}
+	cleanDir := filepath.Clean(baseDir)
+	cleanPath := filepath.Clean(filepath.Join(cleanDir, fileName))
+	if filepath.Dir(cleanPath) != cleanDir {
+		return "", fmt.Errorf("path escapes directory: %s", cleanPath)
+	}
+	return cleanPath, nil
+}
+
+func isForbiddenWireguardUCIKey(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case "preup", "postup", "predown", "postdown", "saveconfig", "pre_up", "post_up", "pre_down", "post_down", "save_config":
+		return true
+	default:
+		return false
+	}
+}
 
 func (d *Dispatcher) handleGetWifiInfo(req json.RawMessage) (interface{}, error) {
 	devices, _ := d.uci.GetSections("wireless", "wifi-device")
@@ -39,19 +67,9 @@ func (d *Dispatcher) handleGetWifiInfo(req json.RawMessage) (interface{}, error)
 		resp[dev] = info
 	}
 
-	netOut, _ := d.uci.Show("network")
+	netSections, _ := d.uci.GetSections("network", "interface")
 	availableNetworks := make([]string, 0)
-	for _, line := range strings.Split(netOut, "\n") {
-		if !strings.Contains(line, "=interface") {
-			continue
-		}
-
-		parts := strings.Split(line, ".")
-		if len(parts) < 2 {
-			continue
-		}
-
-		name := strings.Split(parts[1], "=")[0]
+	for _, name := range netSections {
 		proto, _ := d.uci.Get("network", name, "proto")
 		if proto == "static" {
 			availableNetworks = append(availableNetworks, name)
@@ -116,6 +134,9 @@ func (d *Dispatcher) handleSetWifiInfo(req json.RawMessage) (interface{}, error)
 		if !strings.HasPrefix(radioName, "radio") {
 			continue
 		}
+		if _, devErr := validateWirelessDeviceName(radioName); devErr != nil {
+			return nil, devErr
+		}
 
 		for _, key := range []string{"channel", "htmode", "cell_density"} {
 			if value, ok := radioConfig[key]; ok {
@@ -144,6 +165,9 @@ func (d *Dispatcher) handleSetWifiInfo(req json.RawMessage) (interface{}, error)
 			ifaceName, _ := iface["interface_name"].(string)
 			if ifaceName == "" {
 				continue
+			}
+			if !uciOptionKeyPattern.MatchString(ifaceName) {
+				return nil, fmt.Errorf("invalid wireless interface section: %q", ifaceName)
 			}
 
 			if err := d.uci.Set("wireless", ifaceName, "device", radioName); err != nil {
@@ -176,7 +200,8 @@ func (d *Dispatcher) handleSetWifiInfo(req json.RawMessage) (interface{}, error)
 	if err := d.uci.Commit("wireless"); err != nil {
 		return nil, err
 	}
-	_, _ = d.exec.Run("wifi reload", 30*time.Second)
+	_, _ = d.runArgs(30*time.Second, "wifi", "reload")
+	d.notifyWifiChanged()
 
 	return map[string]interface{}{
 		"reloaded": true,
@@ -195,20 +220,30 @@ func (d *Dispatcher) handleScanWifi(req json.RawMessage) (interface{}, error) {
 	}
 	p := payload.Data
 
-	if p.Device == "" {
-		p.Device = d.selectRadioByBand(p.Band)
+	dev := strings.TrimSpace(p.Device)
+	if dev == "" {
+		dev = d.selectRadioByBand(p.Band)
 	}
-	if p.Device == "" {
-		p.Device = "radio0"
+	if dev == "" {
+		dev = "radio0"
 	}
-
-	out, err := d.exec.Run(fmt.Sprintf("ubus call iwinfo scan '{\"device\":\"%s\"}'", p.Device), 30*time.Second)
+	cleanDev, err := validateWirelessDeviceName(dev)
 	if err != nil {
-		out, err = d.exec.Run(fmt.Sprintf("iwinfo %s scan", p.Device), 30*time.Second)
+		return nil, err
 	}
 
-	if strings.HasPrefix(strings.TrimSpace(out), "{") || strings.HasPrefix(strings.TrimSpace(out), "[") {
-		return json.RawMessage(out), nil
+	scanPayload, err := json.Marshal(map[string]string{"device": cleanDev})
+	if err != nil {
+		return nil, err
+	}
+	out, err := d.runArgs(30*time.Second, "ubus", "call", "iwinfo", "scan", string(scanPayload))
+	if err != nil {
+		out, err = d.runArgs(30*time.Second, "iwinfo", cleanDev, "scan")
+	}
+
+	trimmed := strings.TrimSpace(out)
+	if (strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[")) && json.Valid([]byte(trimmed)) {
+		return json.RawMessage(trimmed), nil
 	}
 	return map[string]string{"scan_result": out}, err
 }
@@ -218,7 +253,7 @@ func (d *Dispatcher) selectRadioByBand(pref string) string {
 		pref = "2g"
 	}
 
-	out, err := d.exec.Run("ubus call network.wireless status", 5*time.Second)
+	out, err := d.runArgs(5*time.Second, "ubus", "call", "network.wireless", "status")
 	if err != nil {
 		if pref == "5g" {
 			return "radio1"
@@ -260,7 +295,8 @@ func (d *Dispatcher) ensureWWANInterface() error {
 
 func (d *Dispatcher) removeExistingSTAInterfaces() error {
 	ifaces, _ := d.uci.GetSections("wireless", "wifi-iface")
-	for _, iface := range ifaces {
+	for i := len(ifaces) - 1; i >= 0; i-- {
+		iface := ifaces[i]
 		mode, _ := d.uci.Get("wireless", iface, "mode")
 		if mode == "sta" {
 			if err := d.uci.Delete("wireless", iface, ""); err != nil {
@@ -367,7 +403,8 @@ func (d *Dispatcher) handleSetWifiRelay(req json.RawMessage) (interface{}, error
 	}
 
 	if apply {
-		_, _ = d.exec.Run("wifi reload", 30*time.Second)
+		_, _ = d.runArgs(30*time.Second, "wifi", "reload")
+		d.notifyWifiChanged()
 	}
 
 	return map[string]interface{}{
@@ -378,7 +415,7 @@ func (d *Dispatcher) handleSetWifiRelay(req json.RawMessage) (interface{}, error
 }
 
 func (d *Dispatcher) hasDefaultRouteV4() bool {
-	out, err := d.exec.Run("ip route show default 2>/dev/null", 5*time.Second)
+	out, err := d.runArgs(5*time.Second, "ip", "route", "show", "default")
 	return err == nil && strings.TrimSpace(out) != ""
 }
 
@@ -387,17 +424,17 @@ func (d *Dispatcher) recoverDefaultRoute() bool {
 		return true
 	}
 
-	_, _ = d.exec.Run("ifup wan >/dev/null 2>&1", 10*time.Second)
+	_, _ = d.runArgs(10*time.Second, "ifup", "wan")
 	if d.hasDefaultRouteV4() {
 		return true
 	}
 
-	_, _ = d.exec.Run("ifup wwan >/dev/null 2>&1", 10*time.Second)
+	_, _ = d.runArgs(10*time.Second, "ifup", "wwan")
 	if d.hasDefaultRouteV4() {
 		return true
 	}
 
-	_, _ = d.exec.Run("/etc/init.d/network reload >/dev/null 2>&1", 20*time.Second)
+	_, _ = d.runArgs(20*time.Second, "/etc/init.d/network", "reload")
 	return d.hasDefaultRouteV4()
 }
 
@@ -430,7 +467,8 @@ func (d *Dispatcher) handleDeleteWifiRelay(req json.RawMessage) (interface{}, er
 
 	defaultRouteRestored := true
 	if apply {
-		_, _ = d.exec.Run("wifi reload", 30*time.Second)
+		_, _ = d.runArgs(30*time.Second, "wifi", "reload")
+		d.notifyWifiChanged()
 		if !d.hasDefaultRouteV4() {
 			defaultRouteRestored = d.recoverDefaultRoute()
 		}
@@ -443,7 +481,7 @@ func (d *Dispatcher) handleDeleteWifiRelay(req json.RawMessage) (interface{}, er
 }
 
 func (d *Dispatcher) handleGetWireguardVpn(req json.RawMessage) (interface{}, error) {
-	if d.distro.IsOpenWrt() {
+	if d.distro != nil && d.distro.IsOpenWrt() {
 		return d.handleGetWireguardVpnOpenWrt()
 	}
 	return d.handleGetWireguardVpnGeneric()
@@ -475,7 +513,11 @@ func (d *Dispatcher) handleGetWireguardVpnOpenWrt() (interface{}, error) {
 
 // handleGetWireguardVpnGeneric reads WireGuard config from /etc/wireguard/wg0.conf (Ubuntu/CentOS).
 func (d *Dispatcher) handleGetWireguardVpnGeneric() (interface{}, error) {
-	out, err := d.exec.Run("cat /etc/wireguard/wg0.conf 2>/dev/null", 5*time.Second)
+	confPath, err := safePathInDir(wireguardConfigDir, "wg0.conf")
+	if err != nil {
+		return nil, err
+	}
+	data, err := os.ReadFile(confPath)
 	if err != nil {
 		return map[string]interface{}{
 			"interface": map[string]interface{}{},
@@ -483,7 +525,7 @@ func (d *Dispatcher) handleGetWireguardVpnGeneric() (interface{}, error) {
 		}, nil
 	}
 
-	iface, peers := parseWireguardConf(out)
+	iface, peers := parseWireguardConf(string(data))
 
 	return map[string]interface{}{
 		"interface": iface,
@@ -509,9 +551,13 @@ func (d *Dispatcher) handleResetWireguardVpn(req json.RawMessage) (interface{}, 
 		return nil, err
 	}
 
-	iface := strings.TrimSpace(payload.Data.Interface)
-	if iface == "" {
-		iface = "wg0"
+	rawIface := strings.TrimSpace(payload.Data.Interface)
+	if rawIface == "" {
+		rawIface = "wg0"
+	}
+	iface, err := validateIfaceName(rawIface)
+	if err != nil {
+		return nil, err
 	}
 
 	flushRoutes := true
@@ -534,11 +580,13 @@ func (d *Dispatcher) handleResetWireguardVpn(req json.RawMessage) (interface{}, 
 			}
 		}
 
-		_, _ = d.exec.Run(fmt.Sprintf("ifdown %s >/dev/null 2>&1", iface), 15*time.Second)
+		_, _ = d.runArgs(15*time.Second, "ifdown", iface)
 		if d.uci != nil {
 			_ = d.uci.Delete("network", iface, "")
-			for _, peer := range peerSections {
-				_ = d.uci.Delete("network", peer, "")
+			for i := len(peerSections) - 1; i >= 0; i-- {
+				if err := d.uci.Delete("network", peerSections[i], ""); err != nil {
+					return nil, err
+				}
 			}
 			if err := d.uci.Commit("network"); err != nil {
 				return nil, err
@@ -550,14 +598,14 @@ func (d *Dispatcher) handleResetWireguardVpn(req json.RawMessage) (interface{}, 
 				if name == "wan" {
 					_ = d.uci.DelList("firewall", zone, "network", iface)
 					_ = d.uci.Commit("firewall")
-					_, _ = d.exec.Run("/etc/init.d/firewall reload >/dev/null 2>&1", 10*time.Second)
+					_, _ = d.runArgs(10*time.Second, "/etc/init.d/firewall", "reload")
 					break
 				}
 			}
 		}
 
 		if flushRoutes {
-			_, _ = d.exec.Run(fmt.Sprintf("ip route flush dev %s proto static >/dev/null 2>&1", iface), 10*time.Second)
+			_, _ = d.runArgs(10*time.Second, "ip", "route", "flush", "dev", iface, "proto", "static")
 			d.cleanupStaticRoutesByHosts(endpointHosts)
 		}
 		_ = d.deleteOpenWrtVpnRoutesHotplugScript(iface)
@@ -569,10 +617,12 @@ func (d *Dispatcher) handleResetWireguardVpn(req json.RawMessage) (interface{}, 
 		}, nil
 	}
 
-	_, _ = d.exec.Run(fmt.Sprintf("wg-quick down %s >/dev/null 2>&1", iface), 30*time.Second)
-	_, _ = d.exec.Run(fmt.Sprintf("rm -f /etc/wireguard/%s.conf", iface), 5*time.Second)
+	_, _ = d.runArgs(30*time.Second, "wg-quick", "down", iface)
+	if confPath, pathErr := safePathInDir(wireguardConfigDir, iface+".conf"); pathErr == nil {
+		_ = os.Remove(confPath)
+	}
 	if flushRoutes {
-		_, _ = d.exec.Run(fmt.Sprintf("ip route flush dev %s proto static >/dev/null 2>&1", iface), 10*time.Second)
+		_, _ = d.runArgs(10*time.Second, "ip", "route", "flush", "dev", iface, "proto", "static")
 	}
 
 	return map[string]interface{}{
@@ -587,9 +637,8 @@ func (d *Dispatcher) handleReloadNetworkAsync(req json.RawMessage) (interface{},
 		return nil, fmt.Errorf("executor unavailable")
 	}
 
-	const command = "/etc/init.d/network reload >/dev/null 2>&1"
 	go func() {
-		if _, err := d.exec.Run(command, 20*time.Second); err != nil {
+		if _, err := d.runArgs(20*time.Second, "/etc/init.d/network", "reload"); err != nil {
 			log.Printf("reload_network_async failed: %v", err)
 		}
 	}()
@@ -609,7 +658,7 @@ func (d *Dispatcher) cleanupStaticRoutesByHosts(hosts []string) {
 				continue
 			}
 			seen[cidr] = struct{}{}
-			_, _ = d.exec.Run(fmt.Sprintf("ip route del %s proto static >/dev/null 2>&1", cidr), 10*time.Second)
+			_, _ = d.runArgs(10*time.Second, "ip", "route", "del", cidr, "proto", "static")
 		}
 	}
 }
@@ -678,16 +727,26 @@ func (d *Dispatcher) handleSetWireguardVpnOpenWrt(req json.RawMessage) (interfac
 	if err := validateWireguardPeerRoutingPolicy(payload.Data.Peers); err != nil {
 		return nil, err
 	}
+	if err := validateWGFieldValues(payload.Data.Interface); err != nil {
+		return nil, err
+	}
+	for _, peer := range payload.Data.Peers {
+		if err := validateWGFieldValues(peer); err != nil {
+			return nil, err
+		}
+	}
 
 	privKey, _ := d.uci.Get("network", "wg0", "private_key")
 	if pk, ok := payload.Data.Interface["private_key"].(string); ok && pk != "" {
-		privKey = pk
+		privKey = stripWGControlChars(pk)
 	}
 
 	_ = d.uci.Delete("network", "wg0", "")
 	peerSections, _ := d.uci.GetSections("network", "wireguard_wg0")
-	for _, peer := range peerSections {
-		_ = d.uci.Delete("network", peer, "")
+	for i := len(peerSections) - 1; i >= 0; i-- {
+		if err := d.uci.Delete("network", peerSections[i], ""); err != nil {
+			return nil, err
+		}
 	}
 
 	if err := d.uci.Set("network", "wg0", "", "interface"); err != nil {
@@ -697,15 +756,22 @@ func (d *Dispatcher) handleSetWireguardVpnOpenWrt(req json.RawMessage) (interfac
 		return nil, err
 	}
 	for k, v := range payload.Data.Interface {
-		if k == "_name" || k == "_type" || k == "proto" || k == "private_key" {
+		if k == "_name" || k == "_type" || k == "proto" || k == "private_key" || isForbiddenWireguardUCIKey(k) {
 			continue
 		}
+		if !uciOptionKeyPattern.MatchString(k) {
+			return nil, fmt.Errorf("invalid wireguard interface option key: %q", k)
+		}
 		if slice, ok := toStringSlice(v); ok {
-			if err := d.uci.SetList("network", "wg0", k, slice); err != nil {
+			cleaned := make([]string, 0, len(slice))
+			for _, s := range slice {
+				cleaned = append(cleaned, stripWGControlChars(s))
+			}
+			if err := d.uci.SetList("network", "wg0", k, cleaned); err != nil {
 				return nil, err
 			}
 		} else {
-			if err := d.uci.Set("network", "wg0", k, fmt.Sprintf("%v", v)); err != nil {
+			if err := d.uci.Set("network", "wg0", k, stripWGControlChars(fmt.Sprintf("%v", v))); err != nil {
 				return nil, err
 			}
 		}
@@ -722,15 +788,22 @@ func (d *Dispatcher) handleSetWireguardVpnOpenWrt(req json.RawMessage) (interfac
 			return nil, err
 		}
 		for k, v := range peer {
-			if k == "_name" || k == "_type" || k == "interface" {
+			if k == "_name" || k == "_type" || k == "interface" || isForbiddenWireguardUCIKey(k) {
 				continue
 			}
+			if !uciOptionKeyPattern.MatchString(k) {
+				return nil, fmt.Errorf("invalid wireguard peer option key: %q", k)
+			}
 			if slice, ok := toStringSlice(v); ok {
-				if err := d.uci.SetList("network", name, k, slice); err != nil {
+				cleaned := make([]string, 0, len(slice))
+				for _, s := range slice {
+					cleaned = append(cleaned, stripWGControlChars(s))
+				}
+				if err := d.uci.SetList("network", name, k, cleaned); err != nil {
 					return nil, err
 				}
 			} else {
-				if err := d.uci.Set("network", name, k, fmt.Sprintf("%v", v)); err != nil {
+				if err := d.uci.Set("network", name, k, stripWGControlChars(fmt.Sprintf("%v", v))); err != nil {
 					return nil, err
 				}
 			}
@@ -748,8 +821,8 @@ func (d *Dispatcher) handleSetWireguardVpnOpenWrt(req json.RawMessage) (interfac
 		if name == "wan" {
 			currentNetworks, _ := d.uci.GetList("firewall", zone, "network")
 			alreadyExists := false
-			for _, net := range currentNetworks {
-				if net == "wg0" {
+			for _, netName := range currentNetworks {
+				if netName == "wg0" {
 					alreadyExists = true
 					break
 				}
@@ -757,13 +830,14 @@ func (d *Dispatcher) handleSetWireguardVpnOpenWrt(req json.RawMessage) (interfac
 			if !alreadyExists {
 				_ = d.uci.AddList("firewall", zone, "network", "wg0")
 				_ = d.uci.Commit("firewall")
-				_, _ = d.exec.Run("/etc/init.d/firewall reload", 10*time.Second)
+				_, _ = d.runArgs(10*time.Second, "/etc/init.d/firewall", "reload")
 			}
 			break
 		}
 	}
 
-	out, err := d.exec.Run("ifdown wg0 >/dev/null 2>&1; ifup wg0 >/dev/null 2>&1", 30*time.Second)
+	_, _ = d.runArgs(15*time.Second, "ifdown", "wg0")
+	out, err := d.runArgs(30*time.Second, "ifup", "wg0")
 	resp := map[string]interface{}{}
 	if err != nil {
 		resp["ifup_exit_code"] = 1
@@ -789,22 +863,33 @@ func (d *Dispatcher) handleSetWireguardVpnGeneric(req json.RawMessage) (interfac
 	if err := validateWireguardPeerRoutingPolicy(payload.Data.Peers); err != nil {
 		return nil, err
 	}
-
-	// Build wg-quick style config
-	conf := buildWireguardConf(payload.Data.Interface, payload.Data.Peers)
-
-	// Ensure config directory exists
-	_, _ = d.exec.Run("mkdir -p /etc/wireguard", 5*time.Second)
-
-	// Write config file (use printf to avoid shell escaping issues with heredoc)
-	escapedConf := strings.ReplaceAll(conf, "'", "'\\''")
-	_, err := d.exec.Run(fmt.Sprintf("printf '%s' > /etc/wireguard/wg0.conf", escapedConf), 5*time.Second)
-	if err != nil {
-		return nil, fmt.Errorf("failed to write wg0.conf: %v", err)
+	if err := validateWGFieldValues(payload.Data.Interface); err != nil {
+		return nil, err
+	}
+	for _, peer := range payload.Data.Peers {
+		if err := validateWGFieldValues(peer); err != nil {
+			return nil, err
+		}
 	}
 
+	// Build wg-quick style config using strict key whitelist
+	conf := buildWireguardConf(payload.Data.Interface, payload.Data.Peers)
+
+	if err := os.MkdirAll(wireguardConfigDir, 0700); err != nil {
+		return nil, fmt.Errorf("failed to create %s: %v", wireguardConfigDir, err)
+	}
+	confPath, err := safePathInDir(wireguardConfigDir, "wg0.conf")
+	if err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(confPath, []byte(conf), 0600); err != nil {
+		return nil, fmt.Errorf("failed to write wg0.conf: %v", err)
+	}
+	_ = os.Chmod(confPath, 0600)
+
 	// Apply: down then up
-	out, applyErr := d.exec.Run("wg-quick down wg0 2>/dev/null; wg-quick up wg0 2>&1", 30*time.Second)
+	_, _ = d.runArgs(15*time.Second, "wg-quick", "down", "wg0")
+	out, applyErr := d.runArgs(30*time.Second, "wg-quick", "up", "wg0")
 	resp := map[string]interface{}{}
 	if applyErr != nil {
 		resp["wg_quick_exit_code"] = 1
@@ -814,7 +899,7 @@ func (d *Dispatcher) handleSetWireguardVpnGeneric(req json.RawMessage) (interfac
 }
 
 func (d *Dispatcher) handleGetWireguardVpnStatus(req json.RawMessage) (interface{}, error) {
-	out, err := d.exec.Run("wg show 2>&1", 10*time.Second)
+	out, err := d.runArgs(10*time.Second, "wg", "show")
 	return map[string]string{"status": out}, err
 }
 
@@ -875,8 +960,8 @@ func normalizeAllowedIPsFromPeer(value interface{}) []string {
 
 	out := make([]string, 0, len(raw))
 	for _, item := range raw {
-		norm := normalizeCIDR(item)
-		if norm != "" {
+		norm, err := normalizeCIDR(item)
+		if err == nil && norm != "" {
 			out = append(out, norm)
 		}
 	}
@@ -896,7 +981,7 @@ func isHostOnlyCIDR(cidr string) bool {
 }
 
 func (d *Dispatcher) handleGenerateWireguardKeys(req json.RawMessage) (interface{}, error) {
-	if d.distro.IsOpenWrt() {
+	if d.distro != nil && d.distro.IsOpenWrt() {
 		return d.handleGenerateWireguardKeysOpenWrt()
 	}
 	return d.handleGenerateWireguardKeysGeneric()
@@ -904,8 +989,6 @@ func (d *Dispatcher) handleGenerateWireguardKeys(req json.RawMessage) (interface
 
 // handleGenerateWireguardKeysOpenWrt generates keys once and stores them under /etc/wireguard.
 func (d *Dispatcher) handleGenerateWireguardKeysOpenWrt() (interface{}, error) {
-	const privKeyPath = "/etc/wireguard/wg0_private.key"
-	const pubKeyPath = "/etc/wireguard/wg0_public.key"
 	syncWireguardPrivateKey := func(privateKey string) error {
 		if d.uci == nil {
 			return nil
@@ -922,16 +1005,24 @@ func (d *Dispatcher) handleGenerateWireguardKeysOpenWrt() (interface{}, error) {
 		return d.uci.Commit("network")
 	}
 
-	if _, err := d.exec.Run("mkdir -p /etc/wireguard", 5*time.Second); err != nil {
+	if err := os.MkdirAll(wireguardConfigDir, 0700); err != nil {
+		return nil, err
+	}
+	privKeyPath, err := safePathInDir(wireguardConfigDir, "wg0_private.key")
+	if err != nil {
+		return nil, err
+	}
+	pubKeyPath, err := safePathInDir(wireguardConfigDir, "wg0_public.key")
+	if err != nil {
 		return nil, err
 	}
 
 	readKey := func(path string) (string, error) {
-		out, err := d.exec.Run(fmt.Sprintf("cat %s 2>/dev/null", path), 5*time.Second)
+		data, err := os.ReadFile(path)
 		if err != nil {
 			return "", err
 		}
-		key := strings.TrimSpace(out)
+		key := strings.TrimSpace(string(data))
 		if key == "" {
 			return "", fmt.Errorf("empty key file: %s", path)
 		}
@@ -941,32 +1032,34 @@ func (d *Dispatcher) handleGenerateWireguardKeysOpenWrt() (interface{}, error) {
 	priv, privErr := readKey(privKeyPath)
 	pub, pubErr := readKey(pubKeyPath)
 	if privErr == nil && pubErr == nil {
+		_ = os.Chmod(privKeyPath, 0600)
 		if err := syncWireguardPrivateKey(priv); err != nil {
 			return nil, err
 		}
 		return map[string]string{"public_key": pub}, nil
 	}
 
-	priv, err := d.exec.Run("wg genkey", 5*time.Second)
+	privOut, err := d.runArgs(5*time.Second, "wg", "genkey")
 	if err != nil {
 		return nil, err
 	}
-	priv = strings.TrimSpace(priv)
+	priv = strings.TrimSpace(privOut)
 
-	pub, err = d.exec.Run(fmt.Sprintf("printf '%%s' '%s' | wg pubkey", priv), 5*time.Second)
+	pubOut, err := d.runArgsWithInput(5*time.Second, priv, "wg", "pubkey")
 	if err != nil {
 		return nil, err
 	}
-	pub = strings.TrimSpace(pub)
+	pub = strings.TrimSpace(pubOut)
 
-	escapedPriv := strings.ReplaceAll(priv, "'", "'\\''")
-	escapedPub := strings.ReplaceAll(pub, "'", "'\\''")
-	if _, err := d.exec.Run(fmt.Sprintf("printf '%%s\n' '%s' > %s", escapedPriv, privKeyPath), 5*time.Second); err != nil {
+	if err := os.WriteFile(privKeyPath, []byte(priv+"\n"), 0600); err != nil {
 		return nil, fmt.Errorf("failed to write private key file: %v", err)
 	}
-	if _, err := d.exec.Run(fmt.Sprintf("printf '%%s\n' '%s' > %s", escapedPub, pubKeyPath), 5*time.Second); err != nil {
+	_ = os.Chmod(privKeyPath, 0600)
+
+	if err := os.WriteFile(pubKeyPath, []byte(pub+"\n"), 0600); err != nil {
 		return nil, fmt.Errorf("failed to write public key file: %v", err)
 	}
+	_ = os.Chmod(pubKeyPath, 0600)
 
 	if err := syncWireguardPrivateKey(priv); err != nil {
 		return nil, err
@@ -977,27 +1070,31 @@ func (d *Dispatcher) handleGenerateWireguardKeysOpenWrt() (interface{}, error) {
 
 // handleGenerateWireguardKeysGeneric generates keys and stores private key in wg0.conf (Ubuntu/CentOS).
 func (d *Dispatcher) handleGenerateWireguardKeysGeneric() (interface{}, error) {
-	priv, err := d.exec.Run("wg genkey", 5*time.Second)
+	privOut, err := d.runArgs(5*time.Second, "wg", "genkey")
 	if err != nil {
 		return nil, err
 	}
-	priv = strings.TrimSpace(priv)
+	priv := stripWGControlChars(privOut)
 
-	pub, err := d.exec.Run(fmt.Sprintf("printf '%%s' '%s' | wg pubkey", priv), 5*time.Second)
+	pubOut, err := d.runArgsWithInput(5*time.Second, priv, "wg", "pubkey")
 	if err != nil {
 		return nil, err
 	}
-	pub = strings.TrimSpace(pub)
+	pub := strings.TrimSpace(pubOut)
 
-	// Ensure config directory exists
-	_, _ = d.exec.Run("mkdir -p /etc/wireguard", 5*time.Second)
-
-	// Write minimal config with private key
-	escapedPriv := strings.ReplaceAll(priv, "'", "'\\''")
-	_, err = d.exec.Run(fmt.Sprintf("printf '[Interface]\\nPrivateKey = %s\\n' > /etc/wireguard/wg0.conf", escapedPriv), 5*time.Second)
+	if err := os.MkdirAll(wireguardConfigDir, 0700); err != nil {
+		return nil, fmt.Errorf("failed to create %s: %v", wireguardConfigDir, err)
+	}
+	confPath, err := safePathInDir(wireguardConfigDir, "wg0.conf")
 	if err != nil {
+		return nil, err
+	}
+
+	content := fmt.Sprintf("[Interface]\nPrivateKey = %s\n", priv)
+	if err := os.WriteFile(confPath, []byte(content), 0600); err != nil {
 		return nil, fmt.Errorf("failed to write wg0.conf: %v", err)
 	}
+	_ = os.Chmod(confPath, 0600)
 
 	return map[string]string{"public_key": pub}, nil
 }
@@ -1020,14 +1117,22 @@ func (d *Dispatcher) handleGetVpnRoutes(req json.RawMessage) (interface{}, error
 			Interface string `json:"interface"`
 		} `json:"data"`
 	}
-	_ = json.Unmarshal(req, &payload)
-
-	iface := payload.Data.Interface
-	if iface == "" {
-		iface = "wg0"
+	if len(bytes.TrimSpace(req)) > 0 {
+		if err := json.Unmarshal(req, &payload); err != nil {
+			return nil, err
+		}
 	}
 
-	out, err := d.exec.Run(fmt.Sprintf("ip route show dev %s proto static", iface), 10*time.Second)
+	rawIface := strings.TrimSpace(payload.Data.Interface)
+	if rawIface == "" {
+		rawIface = "wg0"
+	}
+	iface, err := validateIfaceName(rawIface)
+	if err != nil {
+		return nil, err
+	}
+
+	out, err := d.runArgs(10*time.Second, "ip", "route", "show", "dev", iface, "proto", "static")
 	if err != nil && strings.TrimSpace(out) == "" {
 		return nil, err
 	}
@@ -1051,10 +1156,15 @@ func (d *Dispatcher) handleSetVpnRoutes(req json.RawMessage) (interface{}, error
 		return nil, err
 	}
 
-	iface := payload.Data.Interface
-	if iface == "" {
-		iface = "wg0"
+	rawIface := strings.TrimSpace(payload.Data.Interface)
+	if rawIface == "" {
+		rawIface = "wg0"
 	}
+	iface, err := validateIfaceName(rawIface)
+	if err != nil {
+		return nil, err
+	}
+
 	mode := payload.Data.Mode
 	if mode == "" {
 		mode = "selective"
@@ -1072,16 +1182,6 @@ func (d *Dispatcher) handleSetVpnRoutes(req json.RawMessage) (interface{}, error
 		return nil, fmt.Errorf("unsupported mode: %s", mode)
 	}
 
-	isOpenWrt := d.distro != nil && d.distro.IsOpenWrt()
-	if _, err := d.exec.Run(fmt.Sprintf("ip route flush dev %s proto static", iface), 10*time.Second); err != nil {
-		log.Printf("handleSetVpnRoutes: flush existing routes failed interface=%s err=%v", iface, err)
-	} else {
-		log.Printf("handleSetVpnRoutes: flushed existing routes interface=%s", iface)
-	}
-
-	added := 0
-	failed := 0
-
 	routes, err := parseRouteTargets(payload.Data.Routes)
 	if err != nil {
 		log.Printf("handleSetVpnRoutes: parse routes failed interface=%s err=%v", iface, err)
@@ -1093,8 +1193,18 @@ func (d *Dispatcher) handleSetVpnRoutes(req json.RawMessage) (interface{}, error
 	}
 	log.Printf("handleSetVpnRoutes: selective routes parsed interface=%s count=%d", iface, len(routes))
 
+	isOpenWrt := d.distro != nil && d.distro.IsOpenWrt()
+	if _, err := d.runArgs(10*time.Second, "ip", "route", "flush", "dev", iface, "proto", "static"); err != nil {
+		log.Printf("handleSetVpnRoutes: flush existing routes failed interface=%s err=%v", iface, err)
+	} else {
+		log.Printf("handleSetVpnRoutes: flushed existing routes interface=%s", iface)
+	}
+
+	added := 0
+	failed := 0
+
 	for _, route := range routes {
-		if _, err := d.exec.Run(fmt.Sprintf("ip route add %s dev %s proto static", route.dest, iface), 10*time.Second); err == nil {
+		if _, err := d.runArgs(10*time.Second, "ip", "route", "add", route.dest, "dev", iface, "proto", "static"); err == nil {
 			added++
 		} else {
 			failed++
@@ -1121,41 +1231,60 @@ func (d *Dispatcher) handleSetVpnRoutes(req json.RawMessage) (interface{}, error
 }
 
 func (d *Dispatcher) writeOpenWrtVpnRoutesHotplugScript(iface string, routes []routeTarget) error {
-	if d == nil || d.exec == nil {
-		return fmt.Errorf("executor unavailable")
+	cleanIface, err := validateIfaceName(iface)
+	if err != nil {
+		return err
 	}
 
-	scriptPath := openWrtVpnRoutesHotplugScriptPath(iface)
+	scriptPath, err := openWrtVpnRoutesHotplugScriptPath(cleanIface)
+	if err != nil {
+		return err
+	}
+
 	var script strings.Builder
 	script.WriteString("#!/bin/sh\n")
 	script.WriteString("[ \"$ACTION\" = \"ifup\" ] || exit 0\n")
-	script.WriteString(fmt.Sprintf("[ \"$INTERFACE\" = \"%s\" ] || exit 0\n", iface))
+	script.WriteString(fmt.Sprintf("[ \"$INTERFACE\" = \"%s\" ] || exit 0\n", cleanIface))
 	for _, route := range routes {
-		script.WriteString(fmt.Sprintf("ip route replace %s dev %s proto static\n", route.dest, iface))
+		cleanDest, cidrErr := normalizeCIDR(route.dest)
+		if cidrErr != nil {
+			return cidrErr
+		}
+		script.WriteString(fmt.Sprintf("ip route replace %s dev %s proto static\n", cleanDest, cleanIface))
 	}
 
-	command := fmt.Sprintf(
-		"mkdir -p /etc/hotplug.d/iface && cat <<'EOF' > %s\n%sEOF\nchmod 755 %s",
-		scriptPath,
-		script.String(),
-		scriptPath,
-	)
-	_, err := d.exec.Run(command, 5*time.Second)
-	return err
+	if err := os.MkdirAll(openWrtHotplugIfaceDir, 0755); err != nil {
+		return err
+	}
+	if err := os.WriteFile(scriptPath, []byte(script.String()), 0755); err != nil {
+		return err
+	}
+	return os.Chmod(scriptPath, 0755)
 }
 
 func (d *Dispatcher) deleteOpenWrtVpnRoutesHotplugScript(iface string) error {
-	if d == nil || d.exec == nil {
-		return fmt.Errorf("executor unavailable")
+	cleanIface, err := validateIfaceName(iface)
+	if err != nil {
+		return err
 	}
 
-	scriptPath := openWrtVpnRoutesHotplugScriptPath(iface)
-	_, err := d.exec.Run(fmt.Sprintf("rm -f %s", scriptPath), 5*time.Second)
+	scriptPath, err := openWrtVpnRoutesHotplugScriptPath(cleanIface)
+	if err != nil {
+		return err
+	}
+	err = os.Remove(scriptPath)
+	if os.IsNotExist(err) {
+		return nil
+	}
 	return err
 }
 
-func openWrtVpnRoutesHotplugScriptPath(iface string) string {
-	return fmt.Sprintf("/etc/hotplug.d/iface/99-clawwrt-wg-vpn-routes-%s", iface)
+func openWrtVpnRoutesHotplugScriptPath(iface string) (string, error) {
+	cleanIface, err := validateIfaceName(iface)
+	if err != nil {
+		return "", err
+	}
+	return safePathInDir(openWrtHotplugIfaceDir, "99-clawwrt-wg-vpn-routes-"+cleanIface)
 }
 
 func (d *Dispatcher) handleSetVpnDomainRoutes(req json.RawMessage) (interface{}, error) {
@@ -1169,9 +1298,13 @@ func (d *Dispatcher) handleSetVpnDomainRoutes(req json.RawMessage) (interface{},
 		return nil, err
 	}
 
-	iface := strings.TrimSpace(payload.Data.Interface)
-	if iface == "" {
-		iface = "wg0"
+	rawIface := strings.TrimSpace(payload.Data.Interface)
+	if rawIface == "" {
+		rawIface = "wg0"
+	}
+	iface, err := validateIfaceName(rawIface)
+	if err != nil {
+		return nil, err
 	}
 
 	domains := make([]string, 0, len(payload.Data.Domains))
@@ -1213,7 +1346,7 @@ func (d *Dispatcher) handleSetVpnDomainRoutes(req json.RawMessage) (interface{},
 			if _, ok := seenRoutes[route]; ok {
 				continue
 			}
-			if _, err := d.exec.Run(fmt.Sprintf("ip route replace %s dev %s proto static", route, iface), 10*time.Second); err != nil {
+			if _, err := d.runArgs(10*time.Second, "ip", "route", "replace", route, "dev", iface, "proto", "static"); err != nil {
 				continue
 			}
 			seenRoutes[route] = struct{}{}
@@ -1253,15 +1386,19 @@ func (d *Dispatcher) handleDeleteVpnRoutes(req json.RawMessage) (interface{}, er
 		return nil, err
 	}
 
-	iface := payload.Data.Interface
-	if iface == "" {
-		iface = "wg0"
+	rawIface := strings.TrimSpace(payload.Data.Interface)
+	if rawIface == "" {
+		rawIface = "wg0"
+	}
+	iface, err := validateIfaceName(rawIface)
+	if err != nil {
+		return nil, err
 	}
 
 	deleted := 0
 	failed := 0
 	if payload.Data.FlushAll {
-		if _, err := d.exec.Run(fmt.Sprintf("ip route flush dev %s proto static", iface), 10*time.Second); err != nil {
+		if _, err := d.runArgs(10*time.Second, "ip", "route", "flush", "dev", iface, "proto", "static"); err != nil {
 			failed = 1
 		} else {
 			deleted = -1
@@ -1276,7 +1413,7 @@ func (d *Dispatcher) handleDeleteVpnRoutes(req json.RawMessage) (interface{}, er
 		}
 
 		for _, route := range routes {
-			if _, err := d.exec.Run(fmt.Sprintf("ip route del %s dev %s proto static", route.dest, iface), 10*time.Second); err == nil {
+			if _, err := d.runArgs(10*time.Second, "ip", "route", "del", route.dest, "dev", iface, "proto", "static"); err == nil {
 				deleted++
 			} else {
 				failed++

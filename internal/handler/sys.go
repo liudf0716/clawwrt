@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -8,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/liudf0716/clawwrt/internal/sysutil"
 	"github.com/liudf0716/clawwrt/internal/version"
@@ -42,7 +44,18 @@ func (d *Dispatcher) handleGetNetworkInterfaces(req json.RawMessage) (interface{
 
 func (d *Dispatcher) getSelectedAuthServer() string {
 	val, _ := d.uci.Get("wifidogx", "common", "selected_auth_server")
-	return val
+	return strings.TrimSpace(val)
+}
+
+func (d *Dispatcher) getSelectedLongConn() string {
+	if val, err := d.uci.Get("wifidogx", "common", "selected_long_conn"); err == nil && strings.TrimSpace(val) != "" {
+		return strings.TrimSpace(val)
+	}
+	sections, err := d.uci.GetSections("wifidogx", "longconn")
+	if err == nil && len(sections) > 0 {
+		return strings.TrimSpace(sections[0])
+	}
+	return ""
 }
 
 func (d *Dispatcher) getLongConnMode(section string) string {
@@ -65,15 +78,22 @@ func (d *Dispatcher) handleGetStatus(req json.RawMessage) (interface{}, error) {
 		case "2":
 			authMode = "Local"
 		}
+	} else if modeStr, _ := d.uci.Get("wifidogx", "common", "auth_server_mode"); modeStr != "" {
+		switch strings.ToLower(strings.TrimSpace(modeStr)) {
+		case "cloud":
+			authMode = "Cloud"
+		case "local":
+			authMode = "Local"
+		}
 	}
 
 	internetConnectivity := "no"
-	if out, err := d.exec.Run("ip route show default 2>/dev/null", 5*time.Second); err == nil && strings.TrimSpace(out) != "" {
+	if out, err := d.runArgs(5*time.Second, "ip", "route", "show", "default"); err == nil && strings.TrimSpace(out) != "" {
 		internetConnectivity = "yes"
 	}
 
 	authServerReachable := "no"
-	if d.wdctlx.IsAvailable() {
+	if d.wdctlx != nil && d.wdctlx.IsAvailable() {
 		authServerReachable = "yes"
 	}
 
@@ -88,22 +108,19 @@ func (d *Dispatcher) handleGetStatus(req json.RawMessage) (interface{}, error) {
 	}
 
 	gatewaySettings := make([]map[string]interface{}, 0)
-	sections, _ := d.uci.GetSections("wifidogx", "auth")
-	if len(sections) == 0 {
-		sections, _ = d.uci.GetSections("wifidogx", "gateway")
-	}
+	sections, _ := d.uci.GetSections("wifidogx", "gateway")
 	for _, section := range sections {
-		iface, ifaceErr := d.uci.Get("wifidogx", section, "gw_interface")
-		gatewayID, gatewayErr := d.uci.Get("wifidogx", section, "gw_id")
-		ipv4, ipv4Err := d.uci.Get("wifidogx", section, "gw_address_v4")
-		ipv6, ipv6Err := d.uci.Get("wifidogx", section, "gw_address_v6")
-		channel, channelErr := d.uci.Get("wifidogx", section, "gw_channel")
+		iface := d.getFirstNonEmptyUCIOption("wifidogx", section, "gateway_name", "gateway_interface", "gw_interface")
+		gatewayID := d.getFirstNonEmptyUCIOption("wifidogx", section, "gateway_id", "gw_id")
+		ipv4 := d.getFirstNonEmptyUCIOption("wifidogx", section, "gateway_subnetv4", "gw_address_v4")
+		ipv6 := d.getFirstNonEmptyUCIOption("wifidogx", section, "gateway_subnetv6", "gw_address_v6")
+		channel := d.getFirstNonEmptyUCIOption("wifidogx", section, "gateway_channel", "gw_channel")
 		gatewaySettings = append(gatewaySettings, map[string]interface{}{
-			"interface":  valueOrDefault(iface, ifaceErr, "N/A"),
-			"gateway_id": valueOrDefault(gatewayID, gatewayErr, "N/A"),
-			"ipv4":       valueOrDefault(ipv4, ipv4Err, "N/A"),
-			"ipv6":       valueOrDefault(ipv6, ipv6Err, "N/A"),
-			"channel":    valueOrDefault(channel, channelErr, "N/A"),
+			"interface":  nonEmptyOrDefault(iface, "N/A"),
+			"gateway_id": nonEmptyOrDefault(gatewayID, "N/A"),
+			"ipv4":       nonEmptyOrDefault(ipv4, "N/A"),
+			"ipv6":       nonEmptyOrDefault(ipv6, "N/A"),
+			"channel":    nonEmptyOrDefault(channel, "N/A"),
 		})
 	}
 
@@ -112,8 +129,8 @@ func (d *Dispatcher) handleGetStatus(req json.RawMessage) (interface{}, error) {
 	delConntrack, _ := d.uci.Get("wifidogx", "common", "enable_del_conntrack")
 	gwPort, _ := d.uci.Get("wifidogx", "common", "gw_port")
 	gwHTTPSPort, _ := d.uci.Get("wifidogx", "common", "gw_https_port")
-	checkInterval, _ := d.uci.Get("wifidogx", "common", "checkinterval")
-	clientTimeout, _ := d.uci.Get("wifidogx", "common", "clienttimeout")
+	checkInterval := d.getFirstNonEmptyUCIOption("wifidogx", "common", "check_interval", "checkinterval")
+	clientTimeout := d.getFirstNonEmptyUCIOption("wifidogx", "common", "client_timeout", "clienttimeout")
 
 	return map[string]interface{}{
 		"service":               "apfree-wifidog",
@@ -150,6 +167,13 @@ func (d *Dispatcher) handleGetStatus(req json.RawMessage) (interface{}, error) {
 	}, nil
 }
 
+func nonEmptyOrDefault(v, fallback string) string {
+	if strings.TrimSpace(v) == "" {
+		return fallback
+	}
+	return v
+}
+
 func valueOrDefault(v string, err error, fallback string) string {
 	if err != nil || strings.TrimSpace(v) == "" {
 		return fallback
@@ -181,10 +205,10 @@ func (d *Dispatcher) handleShell(req json.RawMessage) (interface{}, error) {
 		return nil, fmt.Errorf("empty command")
 	}
 	if len(p.Command) > 512 {
-		log.Printf("Shell command too long (%d > 512): %s", len(p.Command), p.Command)
+		log.Printf("Shell command too long (%d > 512)", len(p.Command))
 		return nil, fmt.Errorf("command too long: %d bytes", len(p.Command))
 	}
-	log.Printf("Executing shell command: %s", p.Command)
+	log.Printf("Executing shell command (len=%d)", len(p.Command))
 
 	timeout := time.Duration(p.Timeout) * time.Second
 	if timeout <= 0 {
@@ -217,7 +241,7 @@ func (d *Dispatcher) handleVersion(req json.RawMessage) (interface{}, error) {
 func (d *Dispatcher) handleRebootDevice(req json.RawMessage) (interface{}, error) {
 	go func() {
 		time.Sleep(1 * time.Second)
-		_, _ = d.exec.Run("reboot", 5*time.Second)
+		_, _ = d.runArgs(5*time.Second, "reboot")
 	}()
 	return "rebooting...", nil
 }
@@ -280,9 +304,9 @@ func (d *Dispatcher) handleSetAuthServer(req json.RawMessage) (interface{}, erro
 }
 
 func (d *Dispatcher) handleGetMqttServer(req json.RawMessage) (interface{}, error) {
-	section := d.getSelectedAuthServer()
+	section := d.getSelectedLongConn()
 	if section == "" {
-		return nil, fmt.Errorf("no selected_auth_server")
+		return nil, fmt.Errorf("no selected_long_conn")
 	}
 
 	hostname, _ := d.uci.Get("wifidogx", section, "mqtt_server_hostname")
@@ -314,9 +338,9 @@ func (d *Dispatcher) handleSetMqttServer(req json.RawMessage) (interface{}, erro
 	}
 	p := payload.Data
 
-	section := d.getSelectedAuthServer()
+	section := d.getSelectedLongConn()
 	if section == "" {
-		return nil, fmt.Errorf("no selected_auth_server")
+		return nil, fmt.Errorf("no selected_long_conn")
 	}
 
 	for key, value := range map[string]string{
@@ -347,9 +371,9 @@ func (d *Dispatcher) handleSetMqttServer(req json.RawMessage) (interface{}, erro
 }
 
 func (d *Dispatcher) handleGetWebsocketServer(req json.RawMessage) (interface{}, error) {
-	section := d.getSelectedAuthServer()
+	section := d.getSelectedLongConn()
 	if section == "" {
-		return nil, fmt.Errorf("no selected_auth_server")
+		return nil, fmt.Errorf("no selected_long_conn")
 	}
 
 	hostname, _ := d.uci.Get("wifidogx", section, "ws_server_hostname")
@@ -378,9 +402,9 @@ func (d *Dispatcher) handleSetWebsocketServer(req json.RawMessage) (interface{},
 	}
 	p := payload.Data
 
-	section := d.getSelectedAuthServer()
+	section := d.getSelectedLongConn()
 	if section == "" {
-		return nil, fmt.Errorf("no selected_auth_server")
+		return nil, fmt.Errorf("no selected_long_conn")
 	}
 
 	for key, value := range map[string]string{
@@ -410,6 +434,26 @@ func (d *Dispatcher) handleSetWebsocketServer(req json.RawMessage) (interface{},
 }
 
 const localPortalPageName = "page.html"
+
+func sanitizeLocalPortalPage(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if strings.Contains(trimmed, "://") || strings.Contains(trimmed, "..") || strings.Contains(trimmed, "\\") {
+		return "", fmt.Errorf("invalid portal path: %q", raw)
+	}
+	for _, r := range trimmed {
+		if unicode.IsSpace(r) || r < 0x20 || r == 0x7f {
+			return "", fmt.Errorf("invalid portal path: %q", raw)
+		}
+	}
+	cleaned := strings.TrimLeft(trimmed, "/")
+	if cleaned == "" {
+		return "", fmt.Errorf("invalid portal path: %q", raw)
+	}
+	return cleaned, nil
+}
 
 func resolveLocalPortalURL(getOption func(config, section, option string) (string, error)) string {
 	serverAddr, addrErr := getOption("clawwrt", "main", "server_addr")
@@ -466,7 +510,7 @@ func resolveLocalPortalURLWithCustomPage(getOption func(config, section, option 
 		scheme = "https"
 	}
 
-	trimmedPage := strings.TrimSpace(page)
+	trimmedPage := strings.TrimLeft(strings.TrimSpace(page), "/")
 	if trimmedPage == "" {
 		trimmedPage = localPortalPageName
 	}
@@ -495,7 +539,7 @@ func (d *Dispatcher) handleSetLocalPortal(req json.RawMessage) (interface{}, err
 	}
 
 	if !d.wdctlx.IsAvailable() {
-		log.Printf("set_local_portal: wdctlx socket is not available at %s", sysutil.WdctlxSock)
+		log.Printf("set_local_portal: wdctlx socket is not available at %s", d.wdctlx.SockPath())
 		return nil, fmt.Errorf("wdctlx not available")
 	}
 
@@ -504,15 +548,22 @@ func (d *Dispatcher) handleSetLocalPortal(req json.RawMessage) (interface{}, err
 			Portal string `json:"portal"`
 		} `json:"data"`
 	}
-	if err := json.Unmarshal(req, &payload); err != nil {
-		log.Printf("set_local_portal: failed to unmarshal request: %v", err)
+	if len(bytes.TrimSpace(req)) > 0 {
+		if err := json.Unmarshal(req, &payload); err != nil {
+			log.Printf("set_local_portal: failed to unmarshal request: %v", err)
+			return nil, fmt.Errorf("invalid request: %w", err)
+		}
 	}
-	p := payload.Data
+
+	cleanPage, err := sanitizeLocalPortalPage(payload.Data.Portal)
+	if err != nil {
+		return nil, err
+	}
 
 	portalURL := d.resolveLocalPortalURL()
-	if p.Portal != "" {
+	if cleanPage != "" {
 		// If a specific portal name is provided, use it to override the default page.html
-		portalURL = d.resolveLocalPortalURLWithPage(p.Portal)
+		portalURL = d.resolveLocalPortalURLWithPage(cleanPage)
 	}
 
 	command := buildSetLocalPortalCommand(portalURL)

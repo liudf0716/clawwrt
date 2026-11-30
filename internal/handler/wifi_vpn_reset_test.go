@@ -1,9 +1,12 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net"
+	"os"
+	"path/filepath"
 	"reflect"
 	"sync"
 	"testing"
@@ -61,21 +64,36 @@ func TestEndpointHostToCIDRsIPv4AndHostPort(t *testing.T) {
 }
 
 func TestResetWireguardVpnGenericRunsExpectedCommands(t *testing.T) {
+	oldWGDir := wireguardConfigDir
+	wireguardConfigDir = t.TempDir()
+	t.Cleanup(func() { wireguardConfigDir = oldWGDir })
+
+	confPath := filepath.Join(wireguardConfigDir, "wg0.conf")
+	if err := os.WriteFile(confPath, []byte("[Interface]\n"), 0600); err != nil {
+		t.Fatalf("failed to seed wg0.conf: %v", err)
+	}
+
 	runner := &recordingRunner{}
 	d := NewDispatcher(sysutil.NewUCI(), runner, sysutil.NewWdctlxClient())
+	d.distro = &sysutil.DistroInfo{ID: sysutil.DistroUbuntu}
 
 	response, err := d.handleResetWireguardVpn(json.RawMessage(`{"data":{"interface":"wg0","flush_routes":true}}`))
 	if err != nil {
 		t.Fatalf("handleResetWireguardVpn returned error: %v", err)
 	}
 
-	expectedCommands := []string{
-		"wg-quick down wg0 >/dev/null 2>&1",
-		"rm -f /etc/wireguard/wg0.conf",
-		"ip route flush dev wg0 proto static >/dev/null 2>&1",
+	expectedArgs := [][]string{
+		{"wg-quick", "down", "wg0"},
+		{"ip", "route", "flush", "dev", "wg0", "proto", "static"},
 	}
-	if !reflect.DeepEqual(runner.commands, expectedCommands) {
-		t.Fatalf("unexpected commands: got %#v want %#v", runner.commands, expectedCommands)
+	if !reflect.DeepEqual(runner.argsLog, expectedArgs) {
+		t.Fatalf("unexpected RunArgs calls: got %#v want %#v", runner.argsLog, expectedArgs)
+	}
+	if len(runner.commands) != 0 {
+		t.Fatalf("expected no sh -c Run calls, got %#v", runner.commands)
+	}
+	if _, err := os.Stat(confPath); !os.IsNotExist(err) {
+		t.Fatalf("expected %s to be removed, err=%v", confPath, err)
 	}
 
 	result, ok := response.(map[string]interface{})
@@ -89,8 +107,20 @@ func TestResetWireguardVpnGenericRunsExpectedCommands(t *testing.T) {
 		t.Fatalf("unexpected flush_routes %v", got)
 	}
 }
-	
+
 func TestResetWireguardVpnOpenWrtDeletesHotplugScript(t *testing.T) {
+	oldDir := openWrtHotplugIfaceDir
+	openWrtHotplugIfaceDir = t.TempDir()
+	t.Cleanup(func() { openWrtHotplugIfaceDir = oldDir })
+
+	scriptPath, err := openWrtVpnRoutesHotplugScriptPath("wg0")
+	if err != nil {
+		t.Fatalf("openWrtVpnRoutesHotplugScriptPath failed: %v", err)
+	}
+	if err := os.WriteFile(scriptPath, []byte("#!/bin/sh\n"), 0755); err != nil {
+		t.Fatalf("failed to seed script: %v", err)
+	}
+
 	runner := &recordingRunner{}
 	d := &Dispatcher{exec: runner, distro: &sysutil.DistroInfo{ID: sysutil.DistroOpenWrt}}
 
@@ -99,12 +129,14 @@ func TestResetWireguardVpnOpenWrtDeletesHotplugScript(t *testing.T) {
 		t.Fatalf("handleResetWireguardVpn returned error: %v", err)
 	}
 
-	expectedCommands := []string{
-		"ifdown wg0 >/dev/null 2>&1",
-		"rm -f " + openWrtVpnRoutesHotplugScriptPath("wg0"),
+	expectedArgs := [][]string{
+		{"ifdown", "wg0"},
 	}
-	if !reflect.DeepEqual(runner.commands, expectedCommands) {
-		t.Fatalf("unexpected commands: got %#v want %#v", runner.commands, expectedCommands)
+	if !reflect.DeepEqual(runner.argsLog, expectedArgs) {
+		t.Fatalf("unexpected RunArgs calls: got %#v want %#v", runner.argsLog, expectedArgs)
+	}
+	if _, err := os.Stat(scriptPath); !os.IsNotExist(err) {
+		t.Fatalf("expected hotplug script %s to be deleted, err=%v", scriptPath, err)
 	}
 
 	result, ok := response.(map[string]interface{})
@@ -125,6 +157,7 @@ func TestResetWireguardVpnOpenWrtDeletesHotplugScript(t *testing.T) {
 type blockingRunner struct {
 	mu       sync.Mutex
 	commands []string
+	argsLog  [][]string
 	started  chan struct{}
 	release  chan struct{}
 	once     sync.Once
@@ -148,11 +181,22 @@ func (r *blockingRunner) Run(command string, timeout time.Duration) (string, err
 	return "", nil
 }
 
-func (r *blockingRunner) Commands() []string {
+func (r *blockingRunner) RunArgs(_ context.Context, binary string, args ...string) (string, error) {
+	r.mu.Lock()
+	r.argsLog = append(r.argsLog, append([]string{binary}, args...))
+	r.mu.Unlock()
+	r.once.Do(func() {
+		close(r.started)
+	})
+	<-r.release
+	return "", nil
+}
+
+func (r *blockingRunner) ArgsLog() [][]string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	out := make([]string, len(r.commands))
-	copy(out, r.commands)
+	out := make([][]string, len(r.argsLog))
+	copy(out, r.argsLog)
 	return out
 }
 
@@ -199,9 +243,9 @@ func TestReloadNetworkAsyncReturnsBeforeCommandCompletes(t *testing.T) {
 
 	close(runner.release)
 
-	commands := runner.Commands()
-	expectedCommands := []string{"/etc/init.d/network reload >/dev/null 2>&1"}
-	if !reflect.DeepEqual(commands, expectedCommands) {
-		t.Fatalf("unexpected commands: got %#v want %#v", commands, expectedCommands)
+	argsLog := runner.ArgsLog()
+	expectedArgs := [][]string{{"/etc/init.d/network", "reload"}}
+	if !reflect.DeepEqual(argsLog, expectedArgs) {
+		t.Fatalf("unexpected RunArgs calls: got %#v want %#v", argsLog, expectedArgs)
 	}
 }

@@ -31,7 +31,7 @@ func New() *Config {
 		ServerAddr:        "127.0.0.1",
 		ServerPort:        8001,
 		WSPath:            "/ws/clawwrt",
-		UseSSL:            false,
+		UseSSL:            true,
 		TLSSkipVerify:     false,
 		Protocol:          "websocket",
 		HeartbeatInterval: 60,
@@ -44,15 +44,26 @@ func (c *Config) Load() error {
 	// 1. First, set defaults from UCI if possible
 	c.loadFromUCI()
 
-	// 2. Override with command line flags
-	c.loadFromFlags()
+	// 2. Override token from environment variable (avoids exposing token in argv/ps)
+	c.loadFromEnv()
 
-	// 3. Auto-detect DeviceID if empty
+	// 3. Override with command line flags
+	if err := c.loadFromFlags(); err != nil {
+		return err
+	}
+
+	// 4. Auto-detect DeviceID if empty
 	if c.DeviceID == "" {
 		c.DeviceID = getDeviceID()
 	}
 
-	return nil
+	return c.Validate()
+}
+
+func (c *Config) loadFromEnv() {
+	if val := strings.TrimSpace(os.Getenv("CLAWWRT_TOKEN")); val != "" {
+		c.Token = val
+	}
 }
 
 func (c *Config) loadFromUCI() {
@@ -78,10 +89,10 @@ func (c *Config) loadFromUCI() {
 		c.WSPath = val
 	}
 	if val := getUCIOption("main", "use_ssl"); val != "" {
-		c.UseSSL = val == "1" || val == "on" || val == "true"
+		c.UseSSL = val == "1" || strings.EqualFold(val, "on") || strings.EqualFold(val, "true")
 	}
 	if val := getUCIOption("main", "tls_skip_verify"); val != "" {
-		c.TLSSkipVerify = val == "1" || val == "on" || val == "true"
+		c.TLSSkipVerify = val == "1" || strings.EqualFold(val, "on") || strings.EqualFold(val, "true")
 	}
 	if val := getUCIOption("main", "tls_ca_file"); val != "" {
 		c.TLSCAFile = val
@@ -108,27 +119,43 @@ func (c *Config) loadFromUCI() {
 	}
 }
 
-func (c *Config) loadFromFlags() {
+func (c *Config) loadFromFlags() error {
+	return c.parseFlags(flag.CommandLine, os.Args[1:])
+}
+
+func (c *Config) parseFlags(fs *flag.FlagSet, args []string) error {
 	var (
-		serverAddr = flag.String("a", c.ServerAddr, "Server Address")
-		serverPort = flag.Int("p", c.ServerPort, "Server Port")
-		wsPath     = flag.String("path", c.WSPath, "WebSocket Path")
-		useSSL     = flag.Bool("ssl", c.UseSSL, "Use SSL")
-		tlsSkip    = flag.Bool("tls-skip-verify", c.TLSSkipVerify, "Skip TLS certificate verification")
-		tlsCAFile  = flag.String("tls-ca-file", c.TLSCAFile, "CA certificate file for TLS verification")
-		tlsServer  = flag.String("tls-server-name", c.TLSServerName, "TLS server name override")
-		protocol   = flag.String("protocol", c.Protocol, "Transport protocol: websocket or mqtt")
-		token      = flag.String("t", c.Token, "Auth Token")
-		deviceID   = flag.String("id", c.DeviceID, "Device ID")
-		hbInterval = flag.Int("hb", c.HeartbeatInterval, "Heartbeat Interval")
-		logLevel   = flag.String("l", c.LogLevel, "Log Level")
-		daemon     = flag.Bool("d", c.Daemon, "Run as daemon")
-		version    = flag.Bool("v", false, "Show version")
-		versionL   = flag.Bool("version", false, "Show version")
+		serverAddr = fs.String("a", c.ServerAddr, "Server Address")
+		serverPort = fs.Int("p", c.ServerPort, "Server Port")
+		wsPath     = fs.String("path", c.WSPath, "WebSocket Path")
+		useSSL     = fs.Bool("ssl", c.UseSSL, "Use SSL")
+		tlsSkip    = fs.Bool("tls-skip-verify", c.TLSSkipVerify, "Skip TLS certificate verification")
+		tlsCAFile  = fs.String("tls-ca-file", c.TLSCAFile, "CA certificate file for TLS verification")
+		tlsServer  = fs.String("tls-server-name", c.TLSServerName, "TLS server name override")
+		protocol   = fs.String("protocol", c.Protocol, "Transport protocol: websocket or mqtt")
+		token      = fs.String("t", c.Token, "Auth Token (deprecated: exposes token in process list; use UCI or CLAWWRT_TOKEN)")
+		deviceID   = fs.String("id", c.DeviceID, "Device ID")
+		hbInterval = fs.Int("hb", c.HeartbeatInterval, "Heartbeat Interval")
+		logLevel   = fs.String("l", c.LogLevel, "Log Level")
+		daemon     = fs.Bool("d", c.Daemon, "Run as daemon")
+		version    = fs.Bool("v", false, "Show version")
+		versionL   = fs.Bool("version", false, "Show version")
 	)
 
-	if !flag.Parsed() {
-		flag.Parse()
+	if !fs.Parsed() {
+		if err := fs.Parse(args); err != nil {
+			return err
+		}
+	}
+
+	tokenFlagUsed := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "t" {
+			tokenFlagUsed = true
+		}
+	})
+	if tokenFlagUsed {
+		fmt.Fprintln(os.Stderr, "WARNING: -t flag is deprecated because it exposes the auth token in process arguments; configure UCI clawwrt.main.token or CLAWWRT_TOKEN instead")
 	}
 
 	c.ServerAddr = *serverAddr
@@ -146,13 +173,19 @@ func (c *Config) loadFromFlags() {
 	c.Daemon = *daemon
 	c.ShowVersion = *version || *versionL
 
-	if err := c.Validate(); err != nil {
-		fmt.Fprintf(os.Stderr, "invalid configuration: %v\n", err)
-		os.Exit(2)
-	}
+	return nil
 }
 
 func (c *Config) Validate() error {
+	if strings.TrimSpace(c.ServerAddr) == "" {
+		return fmt.Errorf("server_addr must not be empty")
+	}
+	if c.ServerPort < 1 || c.ServerPort > 65535 {
+		return fmt.Errorf("server_port must be between 1 and 65535, got %d", c.ServerPort)
+	}
+	if c.HeartbeatInterval <= 0 {
+		return fmt.Errorf("heartbeat_interval must be greater than 0, got %d", c.HeartbeatInterval)
+	}
 	if !c.UseSSL {
 		return nil
 	}

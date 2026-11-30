@@ -1,9 +1,11 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
+	"strings"
 	"sync"
 	"time"
 
@@ -15,17 +17,24 @@ type HandlerFunc func(req json.RawMessage) (interface{}, error)
 
 type CommandRunner interface {
 	Run(command string, timeout time.Duration) (string, error)
+	RunArgs(ctx context.Context, binary string, args ...string) (string, error)
+}
+
+type inputCommandRunner interface {
+	RunArgsWithInput(ctx context.Context, input string, binary string, args ...string) (string, error)
 }
 
 type Dispatcher struct {
-	routes map[string]HandlerFunc
-	uci    *sysutil.UCI
-	exec   CommandRunner
-	wdctlx *sysutil.WdctlxClient
-	distro *sysutil.DistroInfo
-	start  time.Time
+	routes                  map[string]HandlerFunc
+	uci                     *sysutil.UCI
+	exec                    CommandRunner
+	wdctlx                  *sysutil.WdctlxClient
+	distro                  *sysutil.DistroInfo
+	start                   time.Time
 	firmwareUpgradeMu       sync.Mutex
 	firmwareUpgradeInFlight bool
+	onWifiChangedMu         sync.RWMutex
+	onWifiChanged           func()
 }
 
 func NewDispatcher(uci *sysutil.UCI, exec CommandRunner, wdctlx *sysutil.WdctlxClient) *Dispatcher {
@@ -40,6 +49,49 @@ func NewDispatcher(uci *sysutil.UCI, exec CommandRunner, wdctlx *sysutil.WdctlxC
 
 	d.registerRoutes()
 	return d
+}
+
+func (d *Dispatcher) SetOnWifiChanged(fn func()) {
+	d.onWifiChangedMu.Lock()
+	d.onWifiChanged = fn
+	d.onWifiChangedMu.Unlock()
+}
+
+func (d *Dispatcher) notifyWifiChanged() {
+	d.onWifiChangedMu.RLock()
+	fn := d.onWifiChanged
+	d.onWifiChangedMu.RUnlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+func (d *Dispatcher) runArgs(timeout time.Duration, binary string, args ...string) (string, error) {
+	if d == nil || d.exec == nil {
+		return "", fmt.Errorf("executor unavailable")
+	}
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return d.exec.RunArgs(ctx, binary, args...)
+}
+
+func (d *Dispatcher) runArgsWithInput(timeout time.Duration, input string, binary string, args ...string) (string, error) {
+	if d == nil || d.exec == nil {
+		return "", fmt.Errorf("executor unavailable")
+	}
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	runner, ok := d.exec.(inputCommandRunner)
+	if !ok {
+		return "", fmt.Errorf("executor does not support stdin input")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return runner.RunArgsWithInput(ctx, input, binary, args...)
 }
 
 func (d *Dispatcher) registerRoutes() {
@@ -164,6 +216,7 @@ func (d *Dispatcher) registerRoutes() {
 	// P1: XFRPC
 	d.routes["set_xfrpc_common"] = d.handleSetXfrpcCommon
 	d.routes["add_xfrpc_tcp_service"] = d.handleAddXfrpcTcpService
+	d.routes["get_xfrpc_config"] = d.handleGetXfrpcCommonConfig
 	d.routes["get_xfrpc_common_config"] = d.handleGetXfrpcCommonConfig
 	d.routes["restart_xfrpc"] = d.handleRestartXfrpc
 	d.routes["get_xfrpc_common"] = d.handleGetXfrpcCommonConfig
@@ -174,8 +227,67 @@ func (d *Dispatcher) registerRoutes() {
 	d.routes["get_all_xfrpc_tcp_services"] = d.handleGetAllXfrpcTcpServices
 }
 
+func isSensitiveLogKey(key string) bool {
+	k := strings.ToLower(strings.TrimSpace(key))
+	switch k {
+	case "token", "auth_token", "access_token", "refresh_token",
+		"password", "passwd", "http_password", "http_pwd", "mqtt_password", "sae_password",
+		"secret", "client_secret", "oidc_client_secret", "secret_key", "privileged_ops_secret",
+		"key", "api_key", "private_key", "privatekey", "preshared_key", "presharedkey", "psk":
+		return true
+	}
+	return strings.Contains(k, "password") ||
+		strings.Contains(k, "passwd") ||
+		strings.Contains(k, "secret") ||
+		strings.Contains(k, "private_key") ||
+		strings.Contains(k, "privatekey") ||
+		strings.Contains(k, "preshared_key") ||
+		strings.Contains(k, "presharedkey") ||
+		strings.HasSuffix(k, "_token") ||
+		strings.HasSuffix(k, "_key") && !strings.HasSuffix(k, "public_key") && !strings.HasSuffix(k, "pubkey")
+}
+
+func redactSensitiveValue(v interface{}) interface{} {
+	switch typed := v.(type) {
+	case map[string]interface{}:
+		out := make(map[string]interface{}, len(typed))
+		for k, val := range typed {
+			if isSensitiveLogKey(k) {
+				out[k] = "[REDACTED]"
+			} else {
+				out[k] = redactSensitiveValue(val)
+			}
+		}
+		return out
+	case []interface{}:
+		out := make([]interface{}, len(typed))
+		for i, item := range typed {
+			out[i] = redactSensitiveValue(item)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+func redactSensitiveJSON(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return "{}"
+	}
+	var parsed interface{}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return fmt.Sprintf("<non-json %d bytes>", len(raw))
+	}
+	redacted := redactSensitiveValue(parsed)
+	encoded, err := json.Marshal(redacted)
+	if err != nil {
+		return fmt.Sprintf("<json %d bytes>", len(raw))
+	}
+	return string(encoded)
+}
+
 func (d *Dispatcher) Dispatch(op, reqID string, raw json.RawMessage) ([]byte, error) {
-	log.Printf("dispatcher received command: op=%q reqID=%q raw=%s", op, reqID, string(raw))
+	log.Printf("dispatcher received command: op=%q reqID=%q payload=%s", op, reqID, redactSensitiveJSON(raw))
 	handler, ok := d.routes[op]
 	if !ok {
 		log.Printf("Unknown op: %s", op)
@@ -192,6 +304,15 @@ func (d *Dispatcher) Dispatch(op, reqID string, raw json.RawMessage) ([]byte, er
 
 	resp := transport.NewSuccessResponse(reqID, op+"_response", res)
 	return json.Marshal(resp)
+}
+
+func (d *Dispatcher) getFirstNonEmptyUCIOption(config, section string, keys ...string) string {
+	for _, k := range keys {
+		if val, err := d.uci.Get(config, section, k); err == nil && strings.TrimSpace(val) != "" {
+			return strings.TrimSpace(val)
+		}
+	}
+	return ""
 }
 
 func (d *Dispatcher) GetHeartbeatPayload() map[string]interface{} {
@@ -216,32 +337,31 @@ func (d *Dispatcher) GetHeartbeatPayload() map[string]interface{} {
 	}
 	payload["device_info"] = dinfo
 
-	// 3. gateway report (from wifidogx sections of type 'gateway' or 'auth')
+	// 3. gateway report (from wifidogx sections of type 'gateway')
 	gws := make([]map[string]interface{}, 0)
-	sections, _ := d.uci.GetSections("wifidogx", "auth")
-	if len(sections) == 0 {
-		sections, _ = d.uci.GetSections("wifidogx", "gateway")
-	}
+	sections, _ := d.uci.GetSections("wifidogx", "gateway")
 	for _, s := range sections {
 		gw := make(map[string]interface{})
-		gid, _ := d.uci.Get("wifidogx", s, "gw_id")
+		gid := d.getFirstNonEmptyUCIOption("wifidogx", s, "gateway_id", "gw_id")
 		if gid == "" {
 			gid = s
 		}
 		gw["gw_id"] = gid
 
-		chanVal, _ := d.uci.Get("wifidogx", s, "gw_channel")
+		chanVal := d.getFirstNonEmptyUCIOption("wifidogx", s, "gateway_channel", "gw_channel")
 		gw["gw_channel"] = chanVal
 
-		addr, _ := d.uci.Get("wifidogx", s, "gw_address_v4")
+		addr := d.getFirstNonEmptyUCIOption("wifidogx", s, "gateway_subnetv4", "gw_address_v4")
 		gw["gw_address_v4"] = addr
 
-		amodeStr, _ := d.uci.Get("wifidogx", s, "auth_mode")
-		amode := 1
-		fmt.Sscanf(amodeStr, "%d", &amode)
+		amodeStr := d.getFirstNonEmptyUCIOption("wifidogx", s, "auth_mode")
+		amode := mode
+		if amodeStr != "" {
+			fmt.Sscanf(amodeStr, "%d", &amode)
+		}
 		gw["auth_mode"] = amode
 
-		iface, _ := d.uci.Get("wifidogx", s, "gw_interface")
+		iface := d.getFirstNonEmptyUCIOption("wifidogx", s, "gateway_name", "gateway_interface", "gw_interface")
 		gw["gw_interface"] = iface
 
 		gws = append(gws, gw)

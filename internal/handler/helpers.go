@@ -3,6 +3,8 @@ package handler
 import (
 	"encoding/json"
 	"fmt"
+	"net"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -13,39 +15,137 @@ type routeTarget struct {
 	dest string
 }
 
+var (
+	ifaceNamePattern      = regexp.MustCompile(`^[a-zA-Z0-9_.-]{1,15}$`)
+	wirelessDevicePattern = regexp.MustCompile(`^[a-zA-Z0-9_.-]{1,32}$`)
+	uciOptionKeyPattern   = regexp.MustCompile(`^[a-zA-Z0-9_]+$`)
+)
+
+func validateIfaceName(iface string) (string, error) {
+	trimmed := strings.TrimSpace(iface)
+	if trimmed == "" || trimmed == "." || trimmed == ".." || strings.Contains(trimmed, "..") {
+		return "", fmt.Errorf("invalid interface name: %q", iface)
+	}
+	if !ifaceNamePattern.MatchString(trimmed) {
+		return "", fmt.Errorf("invalid interface name: %q", iface)
+	}
+	return trimmed, nil
+}
+
+func validateWirelessDeviceName(dev string) (string, error) {
+	trimmed := strings.TrimSpace(dev)
+	if trimmed == "" || trimmed == "." || trimmed == ".." || strings.Contains(trimmed, "..") || strings.HasPrefix(trimmed, "-") {
+		return "", fmt.Errorf("invalid wireless device name: %q", dev)
+	}
+	if !wirelessDevicePattern.MatchString(trimmed) {
+		return "", fmt.Errorf("invalid wireless device name: %q", dev)
+	}
+	return trimmed, nil
+}
+
 // toStringSlice converts a JSON-decoded value to []string if it is a slice,
 // returning (nil, false) for scalar values. This is used to distinguish UCI
 // list fields (e.g. allowed_ips, addresses) from plain option fields so that
 // list entries are written with uci add_list instead of uci set.
 func toStringSlice(v interface{}) ([]string, bool) {
-	arr, ok := v.([]interface{})
-	if !ok {
+	switch arr := v.(type) {
+	case []interface{}:
+		out := make([]string, 0, len(arr))
+		for _, item := range arr {
+			out = append(out, fmt.Sprintf("%v", item))
+		}
+		return out, true
+	case []string:
+		out := make([]string, len(arr))
+		copy(out, arr)
+		return out, true
+	default:
 		return nil, false
 	}
-	out := make([]string, 0, len(arr))
-	for _, item := range arr {
-		out = append(out, fmt.Sprintf("%v", item))
+}
+
+// parseUCIShowValue parses a `uci show` option or list RHS value.
+// Multi-value UCI lists like `'10.0.0.2/24' 'fd00::2/64'` are returned as []string;
+// scalar values like `'wireguard'` are returned as string.
+func parseUCIShowValue(raw string) interface{} {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
 	}
-	return out, true
+	if !strings.HasPrefix(s, "'") {
+		return strings.Trim(s, "'")
+	}
+
+	var items []string
+	i := 0
+	for i < len(s) {
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+			i++
+		}
+		if i >= len(s) {
+			break
+		}
+		if s[i] != '\'' {
+			// Fallback: unquoted remainder
+			items = append(items, strings.Trim(s[i:], "'"))
+			break
+		}
+		i++ // skip opening quote
+		var item strings.Builder
+		closed := false
+		for i < len(s) {
+			if s[i] == '\'' {
+				// Handle UCI '\'' escaped single quote sequence
+				if i+3 < len(s) && s[i+1] == '\\' && s[i+2] == '\'' && s[i+3] == '\'' {
+					item.WriteByte('\'')
+					i += 4
+					continue
+				}
+				i++ // skip closing quote
+				closed = true
+				break
+			}
+			item.WriteByte(s[i])
+			i++
+		}
+		if !closed {
+			// Malformed trailing quote, return best-effort unquoted string
+			return strings.Trim(s, "'")
+		}
+		items = append(items, item.String())
+	}
+
+	if len(items) == 0 {
+		return ""
+	}
+	if len(items) == 1 {
+		return items[0]
+	}
+	return items
 }
 
 func parseUCIShowSection(out string) map[string]interface{} {
 	res := make(map[string]interface{})
 	lines := strings.Split(out, "\n")
 	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
 		parts := strings.SplitN(line, "=", 2)
 		if len(parts) != 2 {
 			continue
 		}
 
-		keyParts := strings.Split(parts[0], ".")
-		if len(keyParts) < 3 {
+		lhs := strings.TrimSpace(parts[0])
+		firstDot := strings.Index(lhs, ".")
+		lastDot := strings.LastIndex(lhs, ".")
+		if firstDot <= 0 || lastDot <= firstDot || lastDot+1 >= len(lhs) {
 			continue
 		}
 
-		key := keyParts[2]
-		val := strings.Trim(parts[1], "'")
-		res[key] = val
+		key := lhs[lastDot+1:]
+		res[key] = parseUCIShowValue(parts[1])
 	}
 	return res
 }
@@ -103,18 +203,26 @@ func formatDurationCompact(d time.Duration) string {
 	return strings.Join(parts, " ")
 }
 
-func normalizeCIDR(dest string) string {
+func normalizeCIDR(dest string) (string, error) {
 	dest = strings.TrimSpace(dest)
 	if dest == "" {
-		return ""
+		return "", fmt.Errorf("empty CIDR")
 	}
-	if strings.Contains(dest, "/") {
-		return dest
+	if !strings.Contains(dest, "/") {
+		ip := net.ParseIP(dest)
+		if ip == nil {
+			return "", fmt.Errorf("invalid IP or CIDR: %q", dest)
+		}
+		if ip4 := ip.To4(); ip4 != nil {
+			return ip4.String() + "/32", nil
+		}
+		return ip.String() + "/128", nil
 	}
-	if strings.Contains(dest, ":") {
-		return dest + "/128"
+	_, ipNet, err := net.ParseCIDR(dest)
+	if err != nil {
+		return "", fmt.Errorf("invalid CIDR %q: %w", dest, err)
 	}
-	return dest + "/32"
+	return ipNet.String(), nil
 }
 
 func parseRouteTargets(raw json.RawMessage) ([]routeTarget, error) {
@@ -122,9 +230,14 @@ func parseRouteTargets(raw json.RawMessage) ([]routeTarget, error) {
 	if err := json.Unmarshal(raw, &stringsOnly); err == nil {
 		out := make([]routeTarget, 0, len(stringsOnly))
 		for _, v := range stringsOnly {
-			if normalized := normalizeCIDR(v); normalized != "" {
-				out = append(out, routeTarget{dest: normalized})
+			if strings.TrimSpace(v) == "" {
+				continue
 			}
+			normalized, normErr := normalizeCIDR(v)
+			if normErr != nil {
+				return nil, normErr
+			}
+			out = append(out, routeTarget{dest: normalized})
 		}
 		return out, nil
 	}
@@ -139,9 +252,14 @@ func parseRouteTargets(raw json.RawMessage) ([]routeTarget, error) {
 			} else if v, ok := item["dest"].(string); ok {
 				dest = v
 			}
-			if normalized := normalizeCIDR(dest); normalized != "" {
-				out = append(out, routeTarget{dest: normalized})
+			if strings.TrimSpace(dest) == "" {
+				continue
 			}
+			normalized, normErr := normalizeCIDR(dest)
+			if normErr != nil {
+				return nil, normErr
+			}
+			out = append(out, routeTarget{dest: normalized})
 		}
 		return out, nil
 	}
@@ -216,64 +334,119 @@ func parseWireguardConf(content string) (map[string]interface{}, []map[string]in
 	return iface, peers
 }
 
-// buildWireguardConf builds a wg-quick style config string from an interface map and peer list.
+func validateWGFieldValues(m map[string]interface{}) error {
+	for k, v := range m {
+		if slice, ok := toStringSlice(v); ok {
+			for _, item := range slice {
+				if strings.ContainsAny(item, "\r\n\x00") {
+					return fmt.Errorf("invalid control character in wireguard field %q", k)
+				}
+			}
+		} else if v != nil {
+			if strings.ContainsAny(fmt.Sprintf("%v", v), "\r\n\x00") {
+				return fmt.Errorf("invalid control character in wireguard field %q", k)
+			}
+		}
+	}
+	return nil
+}
+
+func sanitizeWGValue(v interface{}) string {
+	var raw string
+	if slice, ok := toStringSlice(v); ok {
+		cleaned := make([]string, 0, len(slice))
+		for _, item := range slice {
+			s := stripWGControlChars(item)
+			if s != "" {
+				cleaned = append(cleaned, s)
+			}
+		}
+		return strings.Join(cleaned, ", ")
+	}
+	if v == nil {
+		return ""
+	}
+	raw = fmt.Sprintf("%v", v)
+	return stripWGControlChars(raw)
+}
+
+func stripWGControlChars(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' || r == 0 {
+			return -1
+		}
+		return r
+	}, s)
+	return strings.TrimSpace(s)
+}
+
+func lookupWGField(m map[string]interface{}, keys ...string) (interface{}, bool) {
+	for _, k := range keys {
+		if v, ok := m[k]; ok && v != nil {
+			return v, true
+		}
+	}
+	return nil, false
+}
+
+// buildWireguardConf builds a wg-quick style config string using an explicit whitelist of
+// safe WireGuard fields (stripping shell hook keys like PreUp/PostUp/PreDown/PostDown/SaveConfig).
 func buildWireguardConf(iface map[string]interface{}, peers []map[string]interface{}) string {
 	var sb strings.Builder
 
 	sb.WriteString("[Interface]\n")
-	// Order keys for consistency: PrivateKey, Address, ListenPort, DNS, MTU
-	for _, key := range []string{"PrivateKey", "Address", "ListenPort", "DNS", "MTU"} {
-		if v, ok := iface[key]; ok && v != "" {
-			sb.WriteString(fmt.Sprintf("%s = %s\n", key, v))
+	ifaceSpec := []struct {
+		canonical string
+		aliases   []string
+	}{
+		{"PrivateKey", []string{"PrivateKey", "private_key"}},
+		{"Address", []string{"Address", "addresses", "address"}},
+		{"ListenPort", []string{"ListenPort", "listen_port"}},
+		{"DNS", []string{"DNS", "dns"}},
+		{"MTU", []string{"MTU", "mtu"}},
+		{"FwMark", []string{"FwMark", "fwmark"}},
+		{"Table", []string{"Table", "table"}},
+	}
+	for _, spec := range ifaceSpec {
+		if v, ok := lookupWGField(iface, spec.aliases...); ok {
+			if cleaned := sanitizeWGValue(v); cleaned != "" {
+				sb.WriteString(fmt.Sprintf("%s = %s\n", spec.canonical, cleaned))
+			}
 		}
 	}
-	// Append any remaining keys not in the standard order
-	for k, v := range iface {
-		if k == "PrivateKey" || k == "Address" || k == "ListenPort" || k == "DNS" || k == "MTU" ||
-			k == "_name" || k == "_type" || k == "proto" {
-			continue
-		}
-		if v != "" {
-			sb.WriteString(fmt.Sprintf("%s = %s\n", k, v))
-		}
+
+	peerSpec := []struct {
+		canonical string
+		aliases   []string
+	}{
+		{"PublicKey", []string{"PublicKey", "public_key"}},
+		{"PresharedKey", []string{"PresharedKey", "preshared_key"}},
+		{"Endpoint", []string{"Endpoint", "endpoint"}},
+		{"PersistentKeepalive", []string{"PersistentKeepalive", "persistent_keepalive"}},
 	}
 
 	for _, peer := range peers {
 		sb.WriteString("\n[Peer]\n")
-		for _, key := range []string{"PublicKey", "PresharedKey", "Endpoint", "PersistentKeepalive"} {
-			if v, ok := peer[key]; ok && v != "" {
-				sb.WriteString(fmt.Sprintf("%s = %s\n", key, v))
-			}
-		}
-		// AllowedIPs can have multiple values
-		if allowedIPs, ok := peer["allowed_ips"]; ok {
-			switch v := allowedIPs.(type) {
-			case string:
-				if v != "" {
-					for _, ip := range strings.Split(v, ",") {
-						ip = strings.TrimSpace(ip)
-						if ip != "" {
-							sb.WriteString(fmt.Sprintf("AllowedIPs = %s\n", ip))
-						}
-					}
-				}
-			case []interface{}:
-				for _, ip := range v {
-					if s, ok := ip.(string); ok && s != "" {
-						sb.WriteString(fmt.Sprintf("AllowedIPs = %s\n", s))
-					}
+		for _, spec := range peerSpec {
+			if v, ok := lookupWGField(peer, spec.aliases...); ok {
+				if cleaned := sanitizeWGValue(v); cleaned != "" {
+					sb.WriteString(fmt.Sprintf("%s = %s\n", spec.canonical, cleaned))
 				}
 			}
 		}
-		// Append any remaining peer keys
-		for k, v := range peer {
-			if k == "PublicKey" || k == "PresharedKey" || k == "Endpoint" ||
-				k == "PersistentKeepalive" || k == "allowed_ips" ||
-				k == "_name" || k == "_type" || k == "interface" {
-				continue
-			}
-			if v != "" {
-				sb.WriteString(fmt.Sprintf("%s = %s\n", k, v))
+		if allowedIPs, ok := lookupWGField(peer, "AllowedIPs", "allowed_ips"); ok {
+			if slice, isSlice := toStringSlice(allowedIPs); isSlice {
+				for _, ip := range slice {
+					if cleaned := stripWGControlChars(ip); cleaned != "" {
+						sb.WriteString(fmt.Sprintf("AllowedIPs = %s\n", cleaned))
+					}
+				}
+			} else if s, isStr := allowedIPs.(string); isStr {
+				for _, ip := range strings.Split(s, ",") {
+					if cleaned := stripWGControlChars(ip); cleaned != "" {
+						sb.WriteString(fmt.Sprintf("AllowedIPs = %s\n", cleaned))
+					}
+				}
 			}
 		}
 	}

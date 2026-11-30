@@ -3,7 +3,9 @@ package transport
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/url"
+	"strconv"
 	"time"
 
 	"github.com/liudf0716/clawwrt/internal/config"
@@ -22,7 +24,7 @@ func SendEventOnce(cfg *config.Config, op string, data interface{}) error {
 
 	u := url.URL{
 		Scheme: scheme,
-		Host:   fmt.Sprintf("%s:%d", cfg.ServerAddr, cfg.ServerPort),
+		Host:   net.JoinHostPort(cfg.ServerAddr, strconv.Itoa(cfg.ServerPort)),
 		Path:   cfg.WSPath,
 	}
 
@@ -50,6 +52,7 @@ func SendEventOnce(cfg *config.Config, op string, data interface{}) error {
 	if cfg.Token != "" {
 		connectMsg["token"] = cfg.Token
 	}
+	_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 	if err := conn.WriteJSON(connectMsg); err != nil {
 		return fmt.Errorf("send connect: %w", err)
 	}
@@ -61,6 +64,7 @@ func SendEventOnce(cfg *config.Config, op string, data interface{}) error {
 		"req_id":    fmt.Sprintf("ev_%016x", time.Now().UnixNano()),
 		"data":      data,
 	}
+	_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 	if err := conn.WriteJSON(eventMsg); err != nil {
 		return fmt.Errorf("send event: %w", err)
 	}

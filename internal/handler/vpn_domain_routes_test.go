@@ -1,9 +1,11 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net"
+	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -14,10 +16,17 @@ import (
 
 type recordingRunner struct {
 	commands []string
+	argsLog  [][]string
 }
 
 func (r *recordingRunner) Run(command string, timeout time.Duration) (string, error) {
 	r.commands = append(r.commands, command)
+	return "", nil
+}
+
+func (r *recordingRunner) RunArgs(_ context.Context, binary string, args ...string) (string, error) {
+	entry := append([]string{binary}, args...)
+	r.argsLog = append(r.argsLog, entry)
 	return "", nil
 }
 
@@ -52,13 +61,16 @@ func TestSetVpnDomainRoutesResolvesIPv4AndAddsRoutes(t *testing.T) {
 		t.Fatalf("handleSetVpnDomainRoutes returned error: %v", err)
 	}
 
-	expectedCommands := []string{
-		"ip route replace 1.2.3.4/32 dev wg0 proto static",
-		"ip route replace 5.6.7.8/32 dev wg0 proto static",
-		"ip route replace 9.9.9.9/32 dev wg0 proto static",
+	expectedArgs := [][]string{
+		{"ip", "route", "replace", "1.2.3.4/32", "dev", "wg0", "proto", "static"},
+		{"ip", "route", "replace", "5.6.7.8/32", "dev", "wg0", "proto", "static"},
+		{"ip", "route", "replace", "9.9.9.9/32", "dev", "wg0", "proto", "static"},
 	}
-	if !reflect.DeepEqual(runner.commands, expectedCommands) {
-		t.Fatalf("unexpected commands: got %#v want %#v", runner.commands, expectedCommands)
+	if !reflect.DeepEqual(runner.argsLog, expectedArgs) {
+		t.Fatalf("unexpected RunArgs calls: got %#v want %#v", runner.argsLog, expectedArgs)
+	}
+	if len(runner.commands) != 0 {
+		t.Fatalf("expected no sh -c Run calls, got %#v", runner.commands)
 	}
 
 	result, ok := response.(map[string]interface{})
@@ -85,6 +97,10 @@ func TestSetVpnDomainRoutesResolvesIPv4AndAddsRoutes(t *testing.T) {
 }
 
 func TestSetVpnRoutesOpenWrtWritesHotplugScript(t *testing.T) {
+	oldDir := openWrtHotplugIfaceDir
+	openWrtHotplugIfaceDir = t.TempDir()
+	t.Cleanup(func() { openWrtHotplugIfaceDir = oldDir })
+
 	runner := &recordingRunner{}
 	d := &Dispatcher{exec: runner, distro: &sysutil.DistroInfo{ID: sysutil.DistroOpenWrt}}
 
@@ -93,29 +109,35 @@ func TestSetVpnRoutesOpenWrtWritesHotplugScript(t *testing.T) {
 		t.Fatalf("handleSetVpnRoutes returned error: %v", err)
 	}
 
-	if len(runner.commands) != 4 {
-		t.Fatalf("unexpected command count: got %d want 4 (%#v)", len(runner.commands), runner.commands)
+	expectedArgs := [][]string{
+		{"ip", "route", "flush", "dev", "wg0", "proto", "static"},
+		{"ip", "route", "add", "10.10.0.0/16", "dev", "wg0", "proto", "static"},
+		{"ip", "route", "add", "192.168.50.0/24", "dev", "wg0", "proto", "static"},
 	}
-	if runner.commands[0] != "ip route flush dev wg0 proto static" {
-		t.Fatalf("unexpected flush command: %q", runner.commands[0])
+	if !reflect.DeepEqual(runner.argsLog, expectedArgs) {
+		t.Fatalf("unexpected RunArgs calls: got %#v want %#v", runner.argsLog, expectedArgs)
 	}
-	if runner.commands[1] != "ip route add 10.10.0.0/16 dev wg0 proto static" {
-		t.Fatalf("unexpected first route command: %q", runner.commands[1])
+	if len(runner.commands) != 0 {
+		t.Fatalf("expected no sh -c Run calls, got %#v", runner.commands)
 	}
-	if runner.commands[2] != "ip route add 192.168.50.0/24 dev wg0 proto static" {
-		t.Fatalf("unexpected second route command: %q", runner.commands[2])
+
+	scriptPath, err := openWrtVpnRoutesHotplugScriptPath("wg0")
+	if err != nil {
+		t.Fatalf("openWrtVpnRoutesHotplugScriptPath failed: %v", err)
 	}
-	if !strings.Contains(runner.commands[3], openWrtVpnRoutesHotplugScriptPath("wg0")) {
-		t.Fatalf("hotplug script path missing from command: %q", runner.commands[3])
+	contentBytes, err := os.ReadFile(scriptPath)
+	if err != nil {
+		t.Fatalf("expected hotplug script at %s: %v", scriptPath, err)
 	}
-	if !strings.Contains(runner.commands[3], "[ \"$ACTION\" = \"ifup\" ] || exit 0") {
-		t.Fatalf("hotplug ifup guard missing from command: %q", runner.commands[3])
+	content := string(contentBytes)
+	if !strings.Contains(content, "[ \"$ACTION\" = \"ifup\" ] || exit 0") {
+		t.Fatalf("hotplug ifup guard missing from script: %q", content)
 	}
-	if !strings.Contains(runner.commands[3], "ip route replace 10.10.0.0/16 dev wg0 proto static") {
-		t.Fatalf("first route missing from hotplug script command: %q", runner.commands[3])
+	if !strings.Contains(content, "ip route replace 10.10.0.0/16 dev wg0 proto static") {
+		t.Fatalf("first route missing from hotplug script: %q", content)
 	}
-	if !strings.Contains(runner.commands[3], "ip route replace 192.168.50.0/24 dev wg0 proto static") {
-		t.Fatalf("second route missing from hotplug script command: %q", runner.commands[3])
+	if !strings.Contains(content, "ip route replace 192.168.50.0/24 dev wg0 proto static") {
+		t.Fatalf("second route missing from hotplug script: %q", content)
 	}
 
 	result, ok := response.(map[string]interface{})
@@ -134,6 +156,18 @@ func TestSetVpnRoutesOpenWrtWritesHotplugScript(t *testing.T) {
 }
 
 func TestDeleteVpnRoutesOpenWrtDeletesHotplugScript(t *testing.T) {
+	oldDir := openWrtHotplugIfaceDir
+	openWrtHotplugIfaceDir = t.TempDir()
+	t.Cleanup(func() { openWrtHotplugIfaceDir = oldDir })
+
+	scriptPath, err := openWrtVpnRoutesHotplugScriptPath("wg0")
+	if err != nil {
+		t.Fatalf("openWrtVpnRoutesHotplugScriptPath failed: %v", err)
+	}
+	if err := os.WriteFile(scriptPath, []byte("#!/bin/sh\n"), 0755); err != nil {
+		t.Fatalf("failed to seed script: %v", err)
+	}
+
 	runner := &recordingRunner{}
 	d := &Dispatcher{exec: runner, distro: &sysutil.DistroInfo{ID: sysutil.DistroOpenWrt}}
 
@@ -142,12 +176,14 @@ func TestDeleteVpnRoutesOpenWrtDeletesHotplugScript(t *testing.T) {
 		t.Fatalf("handleDeleteVpnRoutes returned error: %v", err)
 	}
 
-	expectedCommands := []string{
-		"ip route flush dev wg0 proto static",
-		"rm -f " + openWrtVpnRoutesHotplugScriptPath("wg0"),
+	expectedArgs := [][]string{
+		{"ip", "route", "flush", "dev", "wg0", "proto", "static"},
 	}
-	if !reflect.DeepEqual(runner.commands, expectedCommands) {
-		t.Fatalf("unexpected commands: got %#v want %#v", runner.commands, expectedCommands)
+	if !reflect.DeepEqual(runner.argsLog, expectedArgs) {
+		t.Fatalf("unexpected RunArgs calls: got %#v want %#v", runner.argsLog, expectedArgs)
+	}
+	if _, err := os.Stat(scriptPath); !os.IsNotExist(err) {
+		t.Fatalf("expected hotplug script %s to be deleted, err=%v", scriptPath, err)
 	}
 
 	result, ok := response.(map[string]interface{})

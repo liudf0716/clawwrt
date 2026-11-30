@@ -2,16 +2,18 @@ package handler
 
 import (
 	"context"
-	"crypto/tls"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
-	"net/http"
 	"net"
+	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
+	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
@@ -19,6 +21,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode"
 
 	"golang.org/x/sys/unix"
 )
@@ -46,12 +49,12 @@ type dhcpDiagnosePayload struct {
 
 type dnsDiagnosePayload struct {
 	Data struct {
-		DNSServer      string `json:"dns_server"`
-		Domain         string `json:"domain"`
+		DNSServer      string   `json:"dns_server"`
+		Domain         string   `json:"domain"`
 		Domains        []string `json:"domains"`
-		TimeoutSec     int    `json:"timeout_sec"`
-		ProbeCount     int    `json:"probe_count"`
-		ProbeIntervalM int    `json:"probe_interval_ms"`
+		TimeoutSec     int      `json:"timeout_sec"`
+		ProbeCount     int      `json:"probe_count"`
+		ProbeIntervalM int      `json:"probe_interval_ms"`
 	} `json:"data"`
 }
 
@@ -86,20 +89,20 @@ var defaultCaptiveDomains = []string{
 }
 
 type latencySummary struct {
-	Count         int     `json:"count"`
-	Success       int     `json:"success"`
-	Failure       int     `json:"failure"`
-	SuccessRate   float64 `json:"success_rate"`
-	AvgLatencyMS  int64   `json:"avg_latency_ms"`
-	MinLatencyMS  int64   `json:"min_latency_ms"`
-	MaxLatencyMS  int64   `json:"max_latency_ms"`
-	P50LatencyMS  int64   `json:"p50_latency_ms"`
-	P95LatencyMS  int64   `json:"p95_latency_ms"`
-	AvgLatencyUS  int64   `json:"avg_latency_us"`
-	MinLatencyUS  int64   `json:"min_latency_us"`
-	MaxLatencyUS  int64   `json:"max_latency_us"`
-	P50LatencyUS  int64   `json:"p50_latency_us"`
-	P95LatencyUS  int64   `json:"p95_latency_us"`
+	Count        int     `json:"count"`
+	Success      int     `json:"success"`
+	Failure      int     `json:"failure"`
+	SuccessRate  float64 `json:"success_rate"`
+	AvgLatencyMS int64   `json:"avg_latency_ms"`
+	MinLatencyMS int64   `json:"min_latency_ms"`
+	MaxLatencyMS int64   `json:"max_latency_ms"`
+	P50LatencyMS int64   `json:"p50_latency_ms"`
+	P95LatencyMS int64   `json:"p95_latency_ms"`
+	AvgLatencyUS int64   `json:"avg_latency_us"`
+	MinLatencyUS int64   `json:"min_latency_us"`
+	MaxLatencyUS int64   `json:"max_latency_us"`
+	P50LatencyUS int64   `json:"p50_latency_us"`
+	P95LatencyUS int64   `json:"p95_latency_us"`
 }
 
 type probeResult struct {
@@ -116,6 +119,69 @@ type probeResult struct {
 	MessageType string `json:"message_type,omitempty"`
 }
 
+var rfc1123LabelPattern = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$`)
+
+func validateWebDiagnoseHost(rawHost string) (string, error) {
+	host := strings.TrimSpace(rawHost)
+	if host == "" {
+		return "127.0.0.1", nil
+	}
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") && len(host) > 2 {
+		inner := host[1 : len(host)-1]
+		if ip := net.ParseIP(inner); ip != nil {
+			return ip.String(), nil
+		}
+		return "", fmt.Errorf("invalid host: %q", rawHost)
+	}
+	if strings.ContainsAny(host, "@/\\?#%\t\r\n ") {
+		return "", fmt.Errorf("invalid host: %q", rawHost)
+	}
+	for _, r := range host {
+		if unicode.IsSpace(r) || r < 0x20 || r == 0x7f {
+			return "", fmt.Errorf("invalid host: %q", rawHost)
+		}
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.String(), nil
+	}
+	if strings.Contains(host, ":") || len(host) > 253 {
+		return "", fmt.Errorf("invalid host: %q", rawHost)
+	}
+	labels := strings.Split(host, ".")
+	for _, label := range labels {
+		if !rfc1123LabelPattern.MatchString(label) {
+			return "", fmt.Errorf("invalid host: %q", rawHost)
+		}
+	}
+	return host, nil
+}
+
+func validateWebDiagnosePath(rawPath string) (string, error) {
+	path := strings.TrimSpace(rawPath)
+	if path == "" {
+		return "/", nil
+	}
+	for _, r := range path {
+		if unicode.IsSpace(r) || r < 0x20 || r == 0x7f {
+			return "", fmt.Errorf("invalid path: %q", rawPath)
+		}
+	}
+	if !strings.HasPrefix(path, "/") {
+		path = "/" + path
+	}
+	return path, nil
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(strings.TrimSpace(host), "localhost") {
+		return true
+	}
+	if ip := net.ParseIP(strings.TrimSpace(host)); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
+}
+
 func (d *Dispatcher) handleHTTPServiceDiagnose(req json.RawMessage) (interface{}, error) {
 	return d.handleWebServiceDiagnose(req, false)
 }
@@ -130,9 +196,9 @@ func (d *Dispatcher) handleWebServiceDiagnose(req json.RawMessage, isHTTPS bool)
 		return nil, fmt.Errorf("invalid request: %w", err)
 	}
 
-	host := strings.TrimSpace(payload.Data.Host)
-	if host == "" {
-		host = "127.0.0.1"
+	host, err := validateWebDiagnoseHost(payload.Data.Host)
+	if err != nil {
+		return nil, err
 	}
 
 	port := payload.Data.Port
@@ -149,12 +215,9 @@ func (d *Dispatcher) handleWebServiceDiagnose(req json.RawMessage, isHTTPS bool)
 		return nil, fmt.Errorf("invalid port: %d", port)
 	}
 
-	path := strings.TrimSpace(payload.Data.Path)
-	if path == "" {
-		path = "/"
-	}
-	if !strings.HasPrefix(path, "/") {
-		path = "/" + path
+	path, err := validateWebDiagnosePath(payload.Data.Path)
+	if err != nil {
+		return nil, err
 	}
 
 	timeout := normalizeTimeout(payload.Data.TimeoutSec)
@@ -165,15 +228,25 @@ func (d *Dispatcher) handleWebServiceDiagnose(req json.RawMessage, isHTTPS bool)
 	if isHTTPS {
 		scheme = "https"
 	}
-	targetURL := fmt.Sprintf("%s://%s:%d%s", scheme, host, port, path)
+	targetURL := (&url.URL{
+		Scheme: scheme,
+		Host:   net.JoinHostPort(host, strconv.Itoa(port)),
+		Path:   path,
+	}).String()
 
 	transport := &http.Transport{}
 	if isHTTPS {
-		transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+		transport.TLSClientConfig = &tls.Config{
+			MinVersion:         tls.VersionTLS12,
+			InsecureSkipVerify: isLoopbackHost(host),
+		}
 	}
 	client := &http.Client{
 		Timeout:   timeout,
 		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}
 
 	started := time.Now()
@@ -230,9 +303,13 @@ func (d *Dispatcher) handleDHCPDiagnose(req json.RawMessage) (interface{}, error
 		return nil, fmt.Errorf("invalid request: %w", err)
 	}
 
-	iface := strings.TrimSpace(payload.Data.Interface)
-	if iface == "" {
-		iface = "br-lan"
+	rawIface := strings.TrimSpace(payload.Data.Interface)
+	if rawIface == "" {
+		rawIface = "br-lan"
+	}
+	iface, err := validateIfaceName(rawIface)
+	if err != nil {
+		return nil, err
 	}
 
 	dhcpServer := strings.TrimSpace(payload.Data.DHCPServer)
@@ -308,16 +385,16 @@ func (d *Dispatcher) handleDHCPDiagnose(req json.RawMessage) (interface{}, error
 	diagnosis := buildDHCPDiagnosis(summary, errors)
 
 	return map[string]interface{}{
-		"service":          "dnsmasq_dhcp",
-		"interface":        iface,
-		"target_server":    dhcpServer,
-		"probe_count":      probeCount,
-		"timeout_ms":       timeout.Milliseconds(),
+		"service":           "dnsmasq_dhcp",
+		"interface":         iface,
+		"target_server":     dhcpServer,
+		"probe_count":       probeCount,
+		"timeout_ms":        timeout.Milliseconds(),
 		"probe_interval_ms": interval.Milliseconds(),
-		"summary":          summary,
-		"diagnosis":        diagnosis,
-		"results":          results,
-		"total_elapsed_ms": time.Since(started).Milliseconds(),
+		"summary":           summary,
+		"diagnosis":         diagnosis,
+		"results":           results,
+		"total_elapsed_ms":  time.Since(started).Milliseconds(),
 	}, nil
 }
 
@@ -338,7 +415,7 @@ func (d *Dispatcher) handleDNSDiagnose(req json.RawMessage) (interface{}, error)
 	domains := normalizeDNSDomains(payload.Data.Domain, payload.Data.Domains)
 
 	timeout := normalizeTimeout(payload.Data.TimeoutSec)
-	probeCount := normalizeProbeCount(payload.Data.ProbeCount)
+	probeCount := normalizeDNSProbeCount(payload.Data.ProbeCount, len(domains))
 	interval := normalizeProbeInterval(payload.Data.ProbeIntervalM)
 
 	started := time.Now()
@@ -376,8 +453,8 @@ func (d *Dispatcher) handleDNSDiagnose(req json.RawMessage) (interface{}, error)
 	for _, domain := range domains {
 		domainSummary := buildLatencySummary(countDomainProbes(domain, domains, probeCount), byDomainLat[domain])
 		perDomainSummary[domain] = map[string]interface{}{
-			"summary":    domainSummary,
-			"diagnosis":  buildDNSDiagnosis(domainSummary, byDomainErr[domain]),
+			"summary":   domainSummary,
+			"diagnosis": buildDNSDiagnosis(domainSummary, byDomainErr[domain]),
 		}
 	}
 
@@ -449,6 +526,23 @@ func normalizeProbeCount(v int) int {
 	return v
 }
 
+func normalizeDNSProbeCount(v int, domainCount int) int {
+	if v <= 0 {
+		count := 5
+		if domainCount > count {
+			count = domainCount
+		}
+		if count > 50 {
+			count = 50
+		}
+		return count
+	}
+	if v > 50 {
+		return 50
+	}
+	return v
+}
+
 func normalizeTimeout(v int) time.Duration {
 	timeout := time.Duration(v) * time.Second
 	if timeout <= 0 {
@@ -511,7 +605,7 @@ func percentile(sorted []int64, p int) int64 {
 	if p >= 100 {
 		return sorted[len(sorted)-1]
 	}
-	idx := (len(sorted)-1)*p/100
+	idx := (len(sorted) - 1) * p / 100
 	return sorted[idx]
 }
 
@@ -576,6 +670,9 @@ func buildDNSDiagnosis(summary latencySummary, errs []string) map[string]interfa
 	note := "dnsmasq DNS service appears healthy"
 
 	switch {
+	case summary.Count == 0:
+		level = "skipped"
+		note = "domain was not probed (probe_count smaller than domain list)"
 	case summary.Success == 0:
 		level = "critical"
 		note = "no DNS response received; check dnsmasq DNS listener and upstream reachability"
@@ -645,6 +742,8 @@ func dhcpSuggestion(level string) string {
 
 func dnsSuggestion(level string) string {
 	switch level {
+	case "skipped":
+		return "增加 probe_count 以覆盖全部域名，或缩减待测域名列表"
 	case "critical":
 		return "检查dnsmasq监听地址、53/UDP可达性、以及上游DNS连通性"
 	case "warning":
@@ -949,7 +1048,7 @@ func parseDHCPFromIPv4Frame(frame []byte, xid []byte) (string, string, int, net.
 		return "", "", 0, nil, false
 	}
 	ip := frame[offset:]
-	if (ip[0]>>4) != 4 {
+	if (ip[0] >> 4) != 4 {
 		return "", "", 0, nil, false
 	}
 	ihl := int(ip[0]&0x0f) * 4
